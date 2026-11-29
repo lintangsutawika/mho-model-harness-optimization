@@ -151,3 +151,23 @@ def test_budget_note_reaches_the_brief(fake_sdk, monkeypatch):
     _FakeConversation.script = [None]
     agent_mod._run_openhands(fake_sdk, "BRIEF", fake_sdk)
     assert "about 90 tool calls" in _FakeConversation.instances[0].messages[0]
+
+
+def test_two_step_session_nudges_only_step_two(fake_sdk, monkeypatch):
+    """Free parent choice: step 1 (choose) is never nudged; `then` runs once; step 2 is nudged until done."""
+    monkeypatch.setenv("OPTIMIZER_NUDGES", "1")
+    _FakeConversation.script = [None, None, None]
+    calls = {"then": 0, "check": 0}
+
+    def then():
+        calls["then"] += 1
+        return "STEP2"
+
+    def unfinished():
+        calls["check"] += 1
+        return ("still identical", "/w/c/harness") if calls["check"] == 1 else None
+
+    agent_mod._run_openhands(fake_sdk, "BRIEF", fake_sdk, then, unfinished=unfinished)
+    conv = _FakeConversation.instances[0]
+    assert calls["then"] == 1 and conv.runs == 3
+    assert conv.messages[0].startswith("BRIEF") and conv.messages[1] == "STEP2" and "still identical" in conv.messages[2]
