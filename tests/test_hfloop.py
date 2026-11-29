@@ -501,7 +501,10 @@ def test_instructions_render_per_parent_mode(tmp_path):
         assert best == original.stdout                      # best mode: exactly the text the loops used before
     assert "<!--" not in best and "<!--" not in free
     assert "You build ON the frontier-best harness" in best and "parents.json" not in best
-    assert "frontier-best harness" not in free and "## Choosing your parent" in free
+    assert "frontier-best harness" not in free and "## The parent menu" in free and "NOVELTY slot" not in free
+    nov = agent.render_instructions(raw, "novelty")
+    assert "NOVELTY slot" in nov and "## The parent menu" in nov and "You choose which harness" not in nov
+    assert "frontier-best harness" not in nov and "<!--" not in nov
     assert "Build on ACCEPTED winners" not in free and "(your parent)" not in free
     assert agent._build_instructions(md, "", "free") == free
     with pytest.raises(ValueError):
@@ -572,3 +575,16 @@ def test_passed_pool_keeps_passers_that_lost_the_reference_slot(tmp_path):
     loop.accept(1, race)
     assert [json.loads((loop.cands / c / "status.json").read_text())["status"] for c in ("c1", "c2", "c3")] == [
         "accepted", "passed", "rejected"]
+
+
+def test_free_loop_with_probe_writes_novelty(tmp_path):
+    loop, r = _free_loop(tmp_path, rounds=2, winners={}, choices={}, probe_tasks=10, evidence_trials=2)
+    loop.drive()
+    probe = loop.probe_set()
+    ev = [e[1] for e in r.events if e[0] == "evals" and e[1].startswith("evidence-")]
+    assert ev and all(json.loads((loop.run / "evals" / f"{rid}.request.json").read_text())["tasks"] == probe
+                      for rid in ev)                                      # every evidence run = the same probe
+    menu = json.loads((loop.cands / "parents.json").read_text())["candidates"]
+    assert all("novelty" in row and "pareto_rank" in row for row in menu)
+    nov = json.loads((loop.cands / "novelty.json").read_text())
+    assert nov["probe_tasks"] == 10 and set(nov["candidates"]) == {row["candidate"] for row in menu}

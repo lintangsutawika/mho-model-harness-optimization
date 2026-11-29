@@ -230,19 +230,20 @@ def _emit_diffs(dst: Path, paths: dict[str, Path]) -> None:
     _write_diff(paths["parent"], dst, diff_dir / "diff_from_parent.patch")
 
 
-PARENT_MODES = ("best", "free")
-_MODE_BLOCK = re.compile(r"<!-- if MHO_PARENT_MODE=(\w+) -->\n(.*?)<!-- endif -->\n", re.S)
+PARENT_MODES = ("best", "free", "novelty")
+_MODE_BLOCK = re.compile(r"<!-- if MHO_PARENT_MODE=([\w|]+) -->\n(.*?)<!-- endif -->\n", re.S)
 
 
 def render_instructions(text: str, mode: str = "best") -> str:
-    """Keep the `<!-- if MHO_PARENT_MODE=<mode> -->` ... `<!-- endif -->` blocks of `mode`, drop the others' (and
-    every marker). Text outside any block is shared by all modes."""
+    """Keep the `<!-- if MHO_PARENT_MODE=<mode>[|<mode>...] -->` ... `<!-- endif -->` blocks that name `mode`, drop
+    the others (and every marker). Text outside any block is shared by all modes."""
     if mode not in PARENT_MODES:
         raise ValueError(f"MHO_PARENT_MODE {mode!r}: choose from {PARENT_MODES}")
     for m in _MODE_BLOCK.finditer(text):
-        if m.group(1) not in PARENT_MODES:
-            raise ValueError(f"instructions block for unknown MHO_PARENT_MODE {m.group(1)!r}")
-    return _MODE_BLOCK.sub(lambda m: m.group(2) if m.group(1) == mode else "", text)
+        bad = set(m.group(1).split("|")) - set(PARENT_MODES)
+        if bad:
+            raise ValueError(f"instructions block for unknown MHO_PARENT_MODE {sorted(bad)}")
+    return _MODE_BLOCK.sub(lambda m: m.group(2) if mode in m.group(1).split("|") else "", text)
 
 
 def _build_instructions(instructions_md: Path, sibling_note: str = "", mode: str = "best") -> str:
@@ -281,13 +282,30 @@ def sibling_note(tag: str, sibling: str) -> str:
             f"do not read or copy them. Write only under {tag}/.\n")
 
 
-def target_note(tag: str, free: bool = False) -> str:
+def target_note(tag: str, free: bool = False, novelty: bool = False) -> str:
     """Which candidate this session writes (instructions.md only says `<tag>`)."""
-    holds = ("it will hold a copy of the parent you choose in step 1" if free
+    holds = ("it already holds a copy of your novelty-slot parent" if novelty
+             else "it will hold a copy of the parent you choose in step 1" if free
              else "it already holds a copy of the current best harness")
     return (f"\n\n## Your candidate\nThis session's candidate is `{tag}`: edit only "
             f"`./{tag}/harness/` ({holds}) and "
             f"write its rationale to `./{tag}/harness/CANDIDATE.md`.\n")
+
+
+def _novelty_parent(cand_unit: Path, cand_root: Path) -> tuple[str, dict] | None:
+    """MHO_PARENT_MODE=novelty: the parent hfloop wrote to <tag>/parent.json, with its parents.json row; None (the
+    caller falls back to the frontier-best session) when it is missing or has no harness."""
+    try:
+        p = str(json.loads((cand_unit / "parent.json").read_text())["parent"])
+    except (OSError, ValueError, KeyError):
+        return None
+    if not (cand_root / p / "harness" / "pyproject.toml").exists():
+        return None
+    try:
+        rows = json.loads((cand_root / "parents.json").read_text()).get("candidates") or []
+    except (OSError, ValueError):
+        rows = []
+    return p, next((r for r in rows if r.get("candidate") == p), {})
 
 
 def _free_session(cand_root: Path, tags: list[str], paths: dict[str, dict], instructions: str,
@@ -406,6 +424,21 @@ copies the chosen parent's harness into place and then asks you to make your cha
 """
 
 
+def novelty_note(parent: str, row: dict | None) -> str:
+    """The novelty slot's parent, with what makes it different (from its parents.json row)."""
+    nv = (row or {}).get("novelty") or {}
+    wins, losses = nv.get("unique_wins") or [], nv.get("unique_losses") or []
+    lines = [f"- novelty_A_excess {nv.get('novelty_A_excess')}, novelty_B_excess {nv.get('novelty_B_excess')}, "
+             f"local_quality {nv.get('local_quality')}, val_est {(row or {}).get('val_est')}",
+             f"- nearest neighbours: {', '.join(nv.get('nearest') or []) or '-'}",
+             f"- differs on: {'; '.join(nv.get('differs_on') or []) or '-'}",
+             f"- unique wins ({len(wins)}): {', '.join(wins[:15]) or '-'}",
+             f"- unique losses ({len(losses)}): {', '.join(losses[:15]) or '-'}"]
+    return (f"\n\n## Your parent (novelty slot): `{parent}`\n" + "\n".join(lines)
+            + f"\nIts probe traces are under `./{parent}/eval_after/` (the task ids above are `<task>__r<k>` "
+              f"dirs there); its code under `./{parent}/harness/`.\n")
+
+
 def implement_note(chosen: dict[str, tuple[str, str]]) -> str:
     """Step 2 of a free-parent session: the chosen parents are in place."""
     lines = "\n".join(f"  - `./{t}/harness/` now holds a copy of `{p}`'s harness"
@@ -520,9 +553,19 @@ def main() -> int:
     if note:
         print(f"[propose] sibling {os.environ.get('MHO_PROPOSE_SIBLING')}: "
               f"{note.split('Your focus: ')[1].splitlines()[0]}", flush=True)
-    free = (kind == "harness" and os.environ.get("MHO_PARENT_MODE", "best") == "free"
-            and len(eligible_parents(cand_root)) > 1)
-    if free:
+    mode = os.environ.get("MHO_PARENT_MODE", "best")
+    free = kind == "harness" and mode == "free" and len(eligible_parents(cand_root)) > 1
+    slot_parent = _novelty_parent(cand_unit, cand_root) if kind == "harness" and mode == "novelty" else None
+    if slot_parent:
+        tag_p, row = slot_parent
+        _materialize_from(cand_root / tag_p / "harness", harness_dst)
+        paths["parent"] = cand_root / tag_p / "harness"
+        print(f"[propose] novelty slot: parent {tag_p}", flush=True)
+        _run_openhands(cand_root, _build_instructions(_instructions_md(kind),
+                                                      target_note(tag, novelty=True) + note + novelty_note(tag_p, row), "novelty"),
+                       _skill_dir(kind))
+        parent = paths["parent"]
+    elif free:
         _free_session(cand_root, [tag], {tag: paths},
                       _build_instructions(_instructions_md(kind), target_note(tag, True) + note, "free"),
                       _skill_dir(kind))

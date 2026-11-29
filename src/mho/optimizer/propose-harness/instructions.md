@@ -12,7 +12,7 @@ optimization information in one place:
 - `<tag>/status.json` -- that candidate's outcome: the same record as its summary row.
 - `<tag>/eval_before/` and `<tag>/eval_after/` -- the real train-sample execution traces
   (result.json + agent transcripts) for each candidate's base (A) and proposed (B) harness.
-<!-- if MHO_PARENT_MODE=free -->
+<!-- if MHO_PARENT_MODE=free|novelty -->
 - `parents.json` -- the parent menu: every candidate you may build on, with what the val
   gate measured for it (see "Choosing your parent" below).
 <!-- endif -->
@@ -31,8 +31,19 @@ the copy of it the loop places in `./<tag>/harness/` (step 2), editing ONLY that
 (the installable scaffold with pyproject.toml + src/). Treat all OTHER candidates' dirs +
 `frontier.json` + `summary.json` + `status.json` + `parents.json` as READ-ONLY reference --
 never edit them. Your proposal's diff must be confined to `./<tag>/harness/`.
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=novelty -->
+Your parent was chosen for you: this proposal fills the loop's NOVELTY slot, which builds on
+the candidate that behaves most differently from its neighbours (see "Your parent" at the
+end), not on the current best. `./<tag>/harness/` already holds a copy of it. Add ONE
+improvement to it, editing ONLY that directory (the installable scaffold with pyproject.toml
++ src/). Treat all OTHER candidates' dirs + `frontier.json` + `summary.json` + `status.json`
++ `parents.json` as READ-ONLY reference -- never edit them. Your proposal's diff must be
+confined to `./<tag>/harness/`.
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=free|novelty -->
 
-## Choosing your parent
+## The parent menu (`parents.json`)
 Each row of `./parents.json` is one candidate: its own `parent`, its `status` (accepted =
 it was the reference at some point; passed = it passed the val gate, but a sibling with a
 stronger result became the reference; rejected = it did not pass the val gate), what the val
@@ -40,7 +51,16 @@ gate measured against the reference it was `raced_against` (`gate.d_points` +- `
 on `gate.n_tasks` val tasks, `t` = d/se, the `look` it stopped at), `val` / `val_est` (its val
 score, or an estimate of it, in points, on one scale for every row), and its train-sample run
 (`evidence.score`, traces under `evidence.traces` = `<candidate>/eval_after/`). Read the
-candidates' harness code, `CANDIDATE.md` and traces, not only the numbers.
+candidates' harness code, `CANDIDATE.md` and traces, not only the numbers. When present,
+`novelty` says how differently a candidate behaves on the fixed probe tasks from its
+`nearest` neighbours, net of its own run-to-run noise (`novelty_A_excess`: which tasks it
+solves; `novelty_B_excess`: how it works -- turns, tokens, how trials end, which commands),
+`unique_wins` / `unique_losses` are probe tasks it solves that its neighbours fail (and
+back), `differs_on` names its most different behaviors, and `local_quality` is the share of
+its neighbours it beats on `val_est`. `pareto_rank` 1 = no candidate is both better and more
+novel.
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=free -->
 
 How the choice is judged: whatever parent you pick, your candidate is raced against the
 CURRENT reference (`frontier.json` -> `_best.candidate`) on val and accepted only if it is
@@ -48,7 +68,16 @@ significantly better. A rejected candidate can still be the right parent: its id
 helped one failure mode and cost another (fix the cost), or the gate may have stopped it
 early on few tasks (wide se). A small d within the noise is no evidence either way. Pick the
 parent from which your ONE change is most likely to end up significantly better than the
-current reference.
+current reference. Prefer a novel parent when its difference looks like a stepping stone
+(e.g. it solves tasks its neighbours fail) over a near-copy of the reference.
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=novelty -->
+
+How it is judged: your candidate is raced against the CURRENT reference (`frontier.json` ->
+`_best.candidate`) on val and accepted only if it is significantly better. The point of this
+slot is to explore: keep what makes your parent different (its `unique_wins`, `differs_on`)
+and fix what holds it back (its `unique_losses`, its traces), rather than pulling it back
+toward the reference.
 <!-- endif -->
 
 ## HARD CONSTRAINTS (a candidate that violates these will be REJECTED)
@@ -78,7 +107,7 @@ candidates are proposed at once; only the one with the strongest train-gate resu
 <!-- if MHO_PARENT_MODE=best -->
 - `accepted`     -- passed on the train sample and on val: it is the new best (your parent).
 <!-- endif -->
-<!-- if MHO_PARENT_MODE=free -->
+<!-- if MHO_PARENT_MODE=free|novelty -->
 - `accepted`     -- passed on the train sample and on val: it became the reference.
 <!-- endif -->
                     `path` says how ("better" or "cheaper").
@@ -100,7 +129,7 @@ prior candidate's harness. If an idea is already there and failed (REJECTED), or
 re-wording of one that was tried, pick a different failure mode. Build on ACCEPTED winners,
 avoid repeating rejected regressions.
 <!-- endif -->
-<!-- if MHO_PARENT_MODE=free -->
+<!-- if MHO_PARENT_MODE=free|novelty -->
 re-wording of one that was tried, pick a different failure mode. Building on a REJECTED
 candidate is allowed, but your change must then be something other than its idea again.
 <!-- endif -->
@@ -122,4 +151,10 @@ Now: analyze the above, choose your parent and state ONE falsifiable hypothesis 
 then make the single targeted general-purpose change on top of that parent (minimal +
 additive), verify the package still imports, and write CANDIDATE.md (parent / hypothesis /
 changed files / expected effect) (step 2).
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=novelty -->
+Now: analyze the above and your parent's traces, state ONE falsifiable hypothesis, make the
+single targeted general-purpose change on top of your parent (minimal + additive), verify the
+package still imports, and write CANDIDATE.md (parent / hypothesis / changed files / expected
+effect).
 <!-- endif -->

@@ -1,8 +1,20 @@
-# TODO: novelty score for hfloop parent selection
+# Novelty score for hfloop parent selection
 
-Status: **parked** (2026-11-29). Builds on PR #87 (`parent_selection: "free"`, `parent_pool`, `evidence_scope: "gated"`).
-Do the reference drift check (`scripts/optimize/drift_check.py`) first: if the cached reference is biased, the gate
-outcomes the novelty score is ranked against are biased too.
+Status: **implemented, not yet run** (2026-11-29, PR #87): `src/mho/novelty.py` (no LLM), hfloop options below,
+`MHO_PARENT_MODE=novelty` in the proposer. Run the reference drift check (`scripts/optimize/drift_check.py`) before
+relying on gate outcomes, and the open checks at the end before trusting the score.
+
+```json
+"parent_selection": "free", "evidence_scope": "gated",
+"probe_tasks": 150, "probe_fresh": 0, "evidence_trials": 2,
+"novelty_k": 5, "novelty_slot": 1, "passer_choice": "novel"
+```
+- `probe_tasks` > 0 turns novelty on: every evidence run is the same seeded probe sample (+ `probe_fresh` per round);
+  `parents.json` rows get `novelty` + `pareto_rank`; `candidates/novelty.json` holds the table.
+- `novelty_slot: n`: the last n siblings of each round build on the most novel eligible parents (local_quality >= 0.5);
+  `<tag>/parent.json` has `"slot": "novelty"`; the proposer gets the parent's nearest / differs_on / unique wins.
+- `passer_choice: "novel"`: among a gate's passers, the most novel becomes the reference (recorded in
+  `hfloop.json` rounds/<r>/passer_choice). Default `"max_t"`.
 
 ## Why
 

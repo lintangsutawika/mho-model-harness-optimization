@@ -30,6 +30,15 @@ the train-sample evidence for every gated candidate too, alongside the gate, so 
 proposer can read before choosing it; their val records are never shown. In free mode an accept does not supersede
 the next round's speculative proposals (they are raced against the new reference as they are).
 
+Novelty (`probe_tasks` > 0; mho.novelty, no LLM). Evidence runs use a fixed probe sample of the screen pool (the same
+`probe_tasks` tasks for every harness, plus `probe_fresh` fresh tasks per round), so harnesses are comparable:
+parents.json rows gain novelty_A / novelty_B (+ _excess over the harness's own noise floor), nearest, local_quality,
+unique_wins / unique_losses, differs_on and pareto_rank on (val_est, novelty_A_excess); candidates/novelty.json
+holds the same. `novelty_slot: n` (free mode) gives the last n siblings of a round the most novel eligible parents
+(local_quality >= 0.5) instead of a choice (MHO_PARENT_MODE=novelty). `passer_choice: "novel"`: when several
+candidates pass one gate, the most novel passer (novelty_A_excess) becomes the reference instead of the max-t one;
+every option passed the same test, so the guarantee holds.
+
 Overlap (`overlap: true`). The proposer runs on its own endpoint, so it need not wait for the pool:
   - when round r's gate starts, round r+1's proposers start too, on the current reference (speculative: they do not
     see round r's verdicts). If round r accepts nothing, they ARE round r+1's proposals (no proposer wait at all);
@@ -112,6 +121,11 @@ class Config:
     parent_selection: str = "best"     # "best": build on the reference; "free": the proposer picks any gated candidate
     parent_pool: str = "all"           # free mode: "all" gated, "not_worse" (drop significantly worse) or "passed"
     evidence_scope: str | None = None  # "reference" | "gated"; default "gated" in free mode, else "reference"
+    probe_tasks: int = 0               # >0: evidence = a fixed probe sample (+ probe_fresh per round); enables novelty
+    probe_fresh: int = 0
+    novelty_k: int = 5
+    novelty_slot: int = 0              # free mode: siblings per round built on the most novel eligible parents
+    passer_choice: str = "max_t"       # "max_t" | "novel": which of a gate's passers becomes the reference
 
     def __post_init__(self) -> None:
         if self.parent_selection not in PARENT_SELECTION:
@@ -122,6 +136,13 @@ class Config:
             self.evidence_scope = "gated" if self.parent_selection == "free" else "reference"
         if self.evidence_scope not in EVIDENCE_SCOPE:
             raise ValueError(f"evidence_scope {self.evidence_scope!r}: choose from {EVIDENCE_SCOPE}")
+        if self.passer_choice not in ("max_t", "novel"):
+            raise ValueError(f"passer_choice {self.passer_choice!r}: choose from ('max_t', 'novel')")
+        novelty_on = self.probe_tasks > 0 and self.evidence_scope == "gated"
+        if (self.novelty_slot or self.passer_choice == "novel") and not novelty_on:
+            raise ValueError("novelty_slot / passer_choice 'novel' need probe_tasks > 0 and evidence_scope 'gated'")
+        if self.novelty_slot and (self.parent_selection != "free" or self.novelty_slot >= self.proposals):
+            raise ValueError("novelty_slot needs parent_selection 'free' and fewer slots than proposals")
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -337,7 +358,7 @@ class Loop:
         dest = self.cands / ref
         if any((dest / "eval_after").glob("*/result.json")):
             return
-        tasks = evidence_tasks(self.cfg.screen_tasks, self.cfg.evidence_tasks, self.cfg.seed, round_)
+        tasks = self.evidence_sample(round_)
         rid = f"evidence-r{round_}-{ref}"
         # candidate id "eval_after": harbor export writes <dest>/eval_after/<task>__r<k>/ (the proposer's input)
         self.run_evals(rid, {"eval_after": self.harness(ref)}, tasks, self.cfg.evidence_trials, harbor_export=dest)
@@ -345,6 +366,39 @@ class Loop:
     @property
     def free(self) -> bool:
         return self.cfg.parent_selection == "free"
+
+    def probe_set(self) -> list[str]:
+        """The fixed probe sample (same tasks for every harness, for the whole run); [] when probe_tasks is 0."""
+        if not self.cfg.probe_tasks:
+            return []
+        rng = random.Random(f"{self.cfg.seed}:probe")
+        return rng.sample(list(self.cfg.screen_tasks), min(self.cfg.probe_tasks, len(self.cfg.screen_tasks)))
+
+    def evidence_sample(self, round_: int) -> list[str]:
+        """Round `round_`'s evidence tasks: the probe (+ probe_fresh fresh ones) when probing, else a fresh sample."""
+        probe = self.probe_set()
+        if not probe:
+            return evidence_tasks(self.cfg.screen_tasks, self.cfg.evidence_tasks, self.cfg.seed, round_)
+        rest = [t for t in self.cfg.screen_tasks if t not in set(probe)]
+        return probe + evidence_tasks(rest, self.cfg.probe_fresh, self.cfg.seed, round_)
+
+    def novelty(self, rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+        """mho.novelty over the menu's candidates, on the probe tasks (trajectories cached per harness)."""
+        from mho import novelty as nv
+        probe = set(self.probe_set())
+        outcomes, behaviors = {}, {}
+        cache = self.__dict__.setdefault("_behavior_cache", {})
+        for row in rows:
+            tag = row["candidate"]
+            recs = [r for f in sorted((self.run / "evals").glob(f"evidence-r*-{tag}/records.jsonl"))
+                    for r in nv.read_jsonl_dicts(f) if r.get("candidate") in ("eval_after", tag)]
+            outcomes[tag] = nv.trials_from_records(recs, probe)
+            dirs = sorted(d for d in (self.cands / tag / "eval_after").glob("*__r*") if d.is_dir())
+            if cache.get(tag, (None,))[0] != len(dirs):
+                cache[tag] = (len(dirs), nv.load_trials(dirs, probe))
+            behaviors[tag] = cache[tag][1]
+        val = {row["candidate"]: row.get("val_est") for row in rows}
+        return nv.compute(outcomes, behaviors, val, k=self.cfg.novelty_k)
 
     def parent_of(self, tag: str, base: str) -> str:
         """The parent a proposal was built on: the one it chose (free mode, <tag>/parent.json) when that harness
@@ -362,7 +416,7 @@ class Loop:
         todo = [t for t in tags if not any((self.cands / t / "eval_after").glob("*/result.json"))]
         if not todo:
             return
-        tasks = evidence_tasks(self.cfg.screen_tasks, self.cfg.evidence_tasks, self.cfg.seed, round_)
+        tasks = self.evidence_sample(round_)
         conc = max(1, min(len(tasks), self.cfg.total_concurrency // (len(todo) + 1)))
 
         def one(t: str) -> None:
@@ -416,13 +470,28 @@ class Loop:
                     "evidence": evidence(c)})
         for row in rows:
             row["eligible"] = parent_eligible(row, self.cfg.parent_pool)
+        if self.cfg.probe_tasks:
+            from mho.novelty import pareto_ranks
+            nov = self.novelty(rows)
+            for row in rows:
+                row["novelty"] = nov.get(row["candidate"])
+            ranks = pareto_ranks({row["candidate"]: (row.get("val_est"), (row["novelty"] or {}).get("novelty_A_excess"))
+                                  for row in rows})
+            for row in rows:
+                row["pareto_rank"] = ranks.get(row["candidate"])
+            _atomic_json(self.cands / "novelty.json", {"probe_tasks": len(self.probe_set()), "k": self.cfg.novelty_k,
+                                                       "candidates": nov})
         _atomic_json(self.cands / "parents.json", {
             "reference": self.state["reference"], "parent_selection": self.cfg.parent_selection,
             "parent_pool": self.cfg.parent_pool,
             "how_to_read": ("gate.d_points +- gate.se_points: the candidate minus `raced_against` on the first "
                             "gate.n_tasks val tasks (paired); t = d/se. val: the full val score (references only). "
                             "val_est: val, else raced_against's val + d (one scale for all rows; noisy when n_tasks "
-                            "is small). evidence: the train-sample run whose traces are in evidence.traces."),
+                            "is small). evidence: the train-sample run whose traces are in evidence.traces. "
+                            "novelty (when probing; see mho.novelty): how differently it behaves on the fixed probe "
+                            "tasks from its nearest neighbours, net of its own run-to-run noise (_excess); "
+                            "unique_wins = probe tasks it solves that they fail. pareto_rank 1 = no candidate has "
+                            "both a higher val_est and a higher novelty_A_excess."),
             "candidates": rows})
 
     def tags(self, round_: int) -> list[str]:
@@ -444,20 +513,40 @@ class Loop:
         if self.free:
             self.write_parents()
         K = self.cfg.proposals
+        slot_parents = self.novelty_parents(self.cfg.novelty_slot) if self.cfg.novelty_slot else []
         procs = {}
         for k, tag in enumerate(self.tags(round_), 1):
             if (self.harness(tag) / "pyproject.toml").exists() and (self.cands / tag / "proposed.json").exists():
                 continue
+            mode = self.cfg.parent_selection
+            slot = k - (K - len(slot_parents)) - 1          # the last len(slot_parents) siblings are novelty slots
+            (self.cands / tag).mkdir(parents=True, exist_ok=True)
+            if slot >= 0:
+                mode, (par, why) = "novelty", slot_parents[slot]
+                _atomic_json(self.cands / tag / "parent.json", {"parent": par, "reason": why, "slot": "novelty"})
             env = {**os.environ, **self.cfg.propose_env, "MHO_RUN_DIR": str(self.run), "MHO_TAG": tag,
                    "MHO_PROPOSE_KIND": "harness", "MHO_PROPOSE_SIBLING": f"{k}/{K}",
-                   "MICRO_SCAFFOLD_BASE": str(self.harness(START)), "MHO_PARENT_MODE": self.cfg.parent_selection}
-            (self.cands / tag).mkdir(parents=True, exist_ok=True)
+                   "MICRO_SCAFFOLD_BASE": str(self.harness(START)), "MHO_PARENT_MODE": mode}
             out = open(self.cands / tag / "propose.log", "ab")
             procs[tag] = (self.popen(self.cfg.propose_cmd, env=env, stdout=out, stderr=subprocess.STDOUT,
                                      start_new_session=True), out)
             log(f"propose {tag} started (on {base})")
         return {"round": round_, "base": base, "deadline": time.monotonic() + self.cfg.propose_timeout_s,
                 "procs": procs}
+
+    def novelty_parents(self, n: int) -> list[tuple[str, str]]:
+        """Up to `n` distinct (parent, reason) for the novelty slots: eligible menu rows by novelty_A_excess, among
+        those not worse than their neighbourhood (local_quality >= 0.5, or unknown)."""
+        rows = (_read_json(self.cands / "parents.json", {}) or {}).get("candidates") or []
+        pick = []
+        for row in rows:
+            nv = row.get("novelty") or {}
+            ex, lq = nv.get("novelty_A_excess"), nv.get("local_quality")
+            if row.get("eligible") and ex is not None and (lq is None or lq >= 0.5):
+                pick.append((ex, row.get("val_est") or 0.0, row["candidate"], nv))
+        pick.sort(reverse=True)
+        return [(c, f"novelty slot: novelty_A_excess {ex:.3f}, local_quality {nv.get('local_quality')}, "
+                    f"{len(nv.get('unique_wins') or [])} unique wins") for ex, _, c, nv in pick[:n]]
 
     def finish_proposers(self, round_: int, pend: Mapping[str, Any]) -> tuple[list[str], list[str]]:
         """Wait for proposers started by `start_proposers`; returns (valid, invalid) tags."""
@@ -584,7 +673,20 @@ class Loop:
     def accept(self, round_: int, race: Mapping[str, Any]) -> str | None:
         st = race["decisions"]
         winner = st.get("winner")
-        parents = self.state["rounds"].get(str(round_), {}).get("parents") or {}
+        rs_ = self.state["rounds"].setdefault(str(round_), {})
+        passers = [c for c, s in st["states"].items() if s.get("verdict") == "pass"]
+        if winner and self.cfg.passer_choice == "novel" and len(passers) > 1:
+            self.write_parents()
+            nov = {r["candidate"]: (r.get("novelty") or {}).get("novelty_A_excess")
+                   for r in (_read_json(self.cands / "parents.json", {}) or {}).get("candidates") or []}
+            t_of = {c: ((st["states"][c].get("acc") or {}).get("t") or 0.0) for c in passers}
+            chosen = max(passers, key=lambda c: (nov.get(c) is not None, nov.get(c) or 0.0, t_of[c]))
+            rs_["passer_choice"] = {"race_winner": winner, "chosen": chosen, "passers": passers,
+                                    "novelty_A_excess": {c: nov.get(c) for c in passers}}
+            if chosen != winner:
+                log(f"accept: {chosen} (most novel passer) instead of the max-t winner {winner}")
+            winner = chosen
+        parents = rs_.get("parents") or {}
         for c, s in st["states"].items():
             # "passed": passed the gate too, but the winner (max t) became the reference
             status = "accepted" if c == winner else ("passed" if s.get("verdict") == "pass" else "rejected")
