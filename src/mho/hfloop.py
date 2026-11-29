@@ -24,7 +24,8 @@ picks ANY of them as the parent (writes candidates/<tag>/parent.json; the propos
 makes its change). No heuristic picks the parent. What becomes the reference is still decided only by statistics:
 whatever its parent, a proposal is raced against the CURRENT reference on val with the same spending design, and
 accepted only if it passes. `parent_pool` narrows the menu: "not_worse" hides candidates the gate found
-significantly worse than their reference (t <= -1.645); "passed" keeps only candidates that passed the gate (every
+significantly worse than the reference they were raced against (t <= -1.645; a candidate is never re-tested against
+later references); "passed" keeps only candidates that passed the gate (every
 reference, plus a round's other passers -- status "passed" -- which lost the reference slot to the max-t winner). `evidence_scope: "gated"` (the default in free mode) runs
 the train-sample evidence for every gated candidate too, alongside the gate, so a rejected candidate has traces the
 proposer can read before choosing it; their val records are never shown. In free mode an accept does not supersede
@@ -484,7 +485,9 @@ class Loop:
         _atomic_json(self.cands / "parents.json", {
             "reference": self.state["reference"], "parent_selection": self.cfg.parent_selection,
             "parent_pool": self.cfg.parent_pool,
-            "how_to_read": ("gate.d_points +- gate.se_points: the candidate minus `raced_against` on the first "
+            "how_to_read": ("gate.* and `eligible` are relative to `raced_against`, the reference when the "
+                            "candidate was gated (not re-tested against later references). "
+                            "gate.d_points +- gate.se_points: the candidate minus `raced_against` on the first "
                             "gate.n_tasks val tasks (paired); t = d/se. val: the full val score (references only). "
                             "val_est: val, else raced_against's val + d (one scale for all rows; noisy when n_tasks "
                             "is small). evidence: the train-sample run whose traces are in evidence.traces. "
