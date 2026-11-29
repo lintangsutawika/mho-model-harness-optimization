@@ -34,7 +34,8 @@ never edit them. Your proposal's diff must be confined to `./<tag>/harness/`.
 
 ## Choosing your parent
 Each row of `./parents.json` is one candidate: its own `parent`, its `status` (accepted =
-it was the reference at some point; rejected = it did not pass the val gate), what the val
+it was the reference at some point; passed = it passed the val gate, but a sibling with a
+stronger result became the reference; rejected = it did not pass the val gate), what the val
 gate measured against the reference it was `raced_against` (`gate.d_points` +- `gate.se_points`
 on `gate.n_tasks` val tasks, `t` = d/se, the `look` it stopped at), `val` / `val_est` (its val
 score, or an estimate of it, in points, on one scale for every row), and its train-sample run

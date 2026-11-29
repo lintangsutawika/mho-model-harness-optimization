@@ -23,8 +23,9 @@ was raced against (d +- se, t, look, tasks seen), a val estimate on one scale, a
 picks ANY of them as the parent (writes candidates/<tag>/parent.json; the proposer agent then copies that harness and
 makes its change). No heuristic picks the parent. What becomes the reference is still decided only by statistics:
 whatever its parent, a proposal is raced against the CURRENT reference on val with the same spending design, and
-accepted only if it passes. `parent_pool: "not_worse"` additionally hides candidates the gate found significantly
-worse than their reference (t <= -1.645) from the menu. `evidence_scope: "gated"` (the default in free mode) runs
+accepted only if it passes. `parent_pool` narrows the menu: "not_worse" hides candidates the gate found
+significantly worse than their reference (t <= -1.645); "passed" keeps only candidates that passed the gate (every
+reference, plus a round's other passers -- status "passed" -- which lost the reference slot to the max-t winner). `evidence_scope: "gated"` (the default in free mode) runs
 the train-sample evidence for every gated candidate too, alongside the gate, so a rejected candidate has traces the
 proposer can read before choosing it; their val records are never shown. In free mode an accept does not supersede
 the next round's speculative proposals (they are raced against the new reference as they are).
@@ -75,7 +76,7 @@ from harnessforge.stats.reference import Lineage, TopUp, apply_topup
 
 START = "candidate_0"
 PARENT_SELECTION = ("best", "free")
-PARENT_POOL = ("all", "not_worse")
+PARENT_POOL = ("all", "not_worse", "passed")
 EVIDENCE_SCOPE = ("reference", "gated")
 WORSE_T = 1.645                        # parent_pool "not_worse": t at or below -this (one-sided 5%) = significantly worse
 
@@ -109,7 +110,7 @@ class Config:
     seed: int = 20261123
     overlap: bool = False              # propose round r+1 while round r's gate / top-up runs (see module docstring)
     parent_selection: str = "best"     # "best": build on the reference; "free": the proposer picks any gated candidate
-    parent_pool: str = "all"           # free mode: "all" gated candidates, or "not_worse" (drop significantly worse)
+    parent_pool: str = "all"           # free mode: "all" gated, "not_worse" (drop significantly worse) or "passed"
     evidence_scope: str | None = None  # "reference" | "gated"; default "gated" in free mode, else "reference"
 
     def __post_init__(self) -> None:
@@ -238,10 +239,13 @@ def _mean_reward(path: Path) -> tuple[float | None, int]:
 
 
 def parent_eligible(row: Mapping[str, Any], pool: str) -> bool:
-    """Whether a gated candidate is on the parent menu: always under "all"; under "not_worse" unless the gate found
-    it significantly worse than the reference it was raced against. References are always eligible."""
+    """Whether a gated candidate is on the parent menu. "all": every one. "not_worse": unless the gate found it
+    significantly worse than the reference it was raced against. "passed": only those that passed the gate -- the
+    references plus the passers another passer beat to it (status "passed"). References are always eligible."""
     if pool == "all" or row.get("status") == "accepted" or row.get("candidate") == START:
         return True
+    if pool == "passed":
+        return row.get("status") == "passed"
     t = (row.get("gate") or {}).get("t")
     return t is None or t > -WORSE_T
 
@@ -582,7 +586,8 @@ class Loop:
         winner = st.get("winner")
         parents = self.state["rounds"].get(str(round_), {}).get("parents") or {}
         for c, s in st["states"].items():
-            status = "accepted" if c == winner else "rejected"
+            # "passed": passed the gate too, but the winner (max t) became the reference
+            status = "accepted" if c == winner else ("passed" if s.get("verdict") == "pass" else "rejected")
             _atomic_json(self.cands / c / "status.json",
                          {"status": status, "round": round_, "gate": s, "parent": parents.get(c)})
         if not winner:

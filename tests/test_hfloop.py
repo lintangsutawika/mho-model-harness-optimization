@@ -550,3 +550,25 @@ def test_invalid_proposals_record_why(tmp_path):
     loop.write_summary(1, None, None)
     row = json.loads((loop.cands / "summary.json").read_text())[0]["candidates"]["candidate_1_3"]
     assert row == {"verdict": "invalid", "reason": why["candidate_1_3"], "parent": START}
+
+
+def test_passed_pool_keeps_passers_that_lost_the_reference_slot(tmp_path):
+    from mho.hfloop import parent_eligible
+    assert parent_eligible({"candidate": "c", "status": "passed", "gate": {"t": 3.0}}, "passed")
+    assert not parent_eligible({"candidate": "c", "status": "rejected", "gate": {"t": 1.9}}, "passed")
+    assert parent_eligible({"candidate": START, "status": "accepted"}, "passed")
+    _start(tmp_path)
+    loop = Loop(cfg(tmp_path), "http://ep", runner=FakeEvals())
+    loop.ensure_reference()
+    d = loop.evals_dir("gate-r1")
+    d.mkdir(parents=True)
+    write_jsonl(d / "records.jsonl", [rec(c, t, i) for c in ("c1", "c2") for t in TASKS for i in range(4)])
+    for c in ("c1", "c2", "c3"):
+        (loop.cands / c).mkdir(parents=True)
+    race = {"looks": [{}], "decisions": {"winner": "c1", "states": {
+        "c1": {"verdict": "pass", "look": 1, "acc": {"d": 0.06, "se": 0.01, "t": 6.0}, "efficacy": 2.5, "fraction": 1.0},
+        "c2": {"verdict": "pass", "look": 1, "acc": {"d": 0.04, "se": 0.01, "t": 4.0}},
+        "c3": {"verdict": "fail", "look": 1, "acc": {"d": 0.0, "se": 0.01, "t": 0.0}}}}}
+    loop.accept(1, race)
+    assert [json.loads((loop.cands / c / "status.json").read_text())["status"] for c in ("c1", "c2", "c3")] == [
+        "accepted", "passed", "rejected"]
