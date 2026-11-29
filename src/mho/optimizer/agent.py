@@ -15,6 +15,10 @@ across iterations; each proposer still emits one output.
     MHO_TAG            this iteration's tag (e.g. candidate_1_0_1); the loop picks it
                        (encodes iteration/version/try).
     MHO_PROPOSE_KIND   "harness" (default) or "model".
+    MHO_PARENT_MODE    "best" (default): the candidate starts as a copy of the frontier-best. "free" (meta-harness,
+                       harness kind): the session first picks its parent from candidates/parents.json (any gated
+                       candidate) and writes <tag>/parent.json; the chosen harness is then copied in and the same
+                       session makes its change (see choose_note). With one eligible parent it behaves as "best".
     MICRO_SCAFFOLD_BASE  the original/immutable base scaffold (for diff_from_base); default
                        scaffold.DEFAULT_BASE when unset.
     OPTIMIZER_MODEL / OPTIMIZER_LLM_API_KEY / OPTIMIZER_LLM_BASE_URL   the proposer LLM
@@ -40,6 +44,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
 
 from harness import scaffold  # DEFAULT_BASE + _IGNORE (single source of truth for the copy)
 
@@ -129,7 +134,7 @@ def _derive_paths(candidate_dir: Path) -> dict[str, Path]:
             cand_trials.append(_src)
     trials = cand_trials if cand_trials else Path("")
     return {"frontier": frontier, "summary": summary, "diff_dir": diff_dir,
-            "parent": parent, "trials": trials}
+            "parent": parent, "trials": trials, "best": best_tag}
 
 
 def _stage_prior_results(dst: Path, paths: dict[str, Path]) -> None:
@@ -260,14 +265,50 @@ def sibling_note(tag: str, sibling: str) -> str:
             f"do not read or copy them. Write only under {tag}/.\n")
 
 
-def target_note(tag: str) -> str:
+def target_note(tag: str, free: bool = False) -> str:
     """Which candidate this session writes (instructions.md only says `<tag>`)."""
+    holds = ("it will hold a copy of the parent you choose in step 1" if free
+             else "it already holds a copy of the current best harness")
     return (f"\n\n## Your candidate\nThis session's candidate is `{tag}`: edit only "
-            f"`./{tag}/harness/` (it already holds a copy of the current best harness) and "
+            f"`./{tag}/harness/` ({holds}) and "
             f"write its rationale to `./{tag}/harness/CANDIDATE.md`.\n")
 
 
-def joint_note(base: str, tags: list[str]) -> str:
+def _free_session(cand_root: Path, tags: list[str], paths: dict[str, dict], instructions: str,
+                  skill_dir: Path) -> bool:
+    """MHO_PARENT_MODE=free: one session picks a parent per tag (step 1), the loop copies each in, the same session
+    makes the changes (step 2). Updates paths[tag]["parent"]. False (nothing done) when the menu has at most one
+    parent: the caller then runs the plain single-step session on the frontier-best."""
+    eligible = eligible_parents(cand_root)
+    if os.environ.get("MHO_PARENT_MODE", "best") != "free" or len(eligible) <= 1:
+        return False
+    default = paths[tags[0]]["best"] or next(iter(eligible))
+    for t in tags:
+        (cand_root / t).mkdir(parents=True, exist_ok=True)
+        (cand_root / t / "parent.json").unlink(missing_ok=True)
+
+    def then() -> str:
+        chosen = {}
+        for t in tags:
+            unit = cand_root / t
+            p, why = resolve_parent(unit, eligible, default)
+            h = unit / "harness"
+            if h.exists():                     # written in step 1 against the instructions: keep it aside
+                aside = unit / "harness.step1"
+                if aside.exists():
+                    shutil.rmtree(aside)
+                os.replace(h, aside)
+            _materialize_from(cand_root / p / "harness", h)
+            paths[t]["parent"] = cand_root / p / "harness"
+            chosen[t] = (p, why)
+            print(f"[propose] {t}: parent {p}" + (f" ({why})" if why else ""), flush=True)
+        return implement_note(chosen)
+
+    _run_openhands(cand_root, instructions + choose_note(tags, default), skill_dir, then)
+    return True
+
+
+def joint_note(base: str, tags: list[str], free: bool = False) -> str:
     """Instructions for ONE session that writes every sibling of a round (MHO_PROPOSE_TAGS).
     The point of a joint session over independent ones: it can choose M ideas that differ on
     purpose, instead of M sessions converging on the same obvious fix."""
@@ -275,14 +316,15 @@ def joint_note(base: str, tags: list[str]) -> str:
     dirs = "\n".join(f"  - `./{t}/harness/`  (rationale: `./{t}/harness/CANDIDATE.md`)"
                      for t in tags)
     menu = "\n".join(f"  - {f}" for f in SIBLING_FOCUS)
+    holds = ("Each directory will hold a copy of the parent you choose for it in step 1 (they may differ)"
+             if free else "Every directory already holds a copy of the current best harness")
     return f"""
 
 ## This session writes {n} candidates
 This round evaluates {n} candidates side by side on the same train sample; the one with the
 strongest train-gate evidence goes to val. You write ALL {n} in this one session. This
 overrides "exactly one improved scaffold" in the skill: produce one per directory below, and
-each one is still exactly ONE mechanism with its own CANDIDATE.md. Every directory already
-holds a copy of the current best harness:
+each one is still exactly ONE mechanism with its own CANDIDATE.md. {holds}:
 {dirs}
 
 1. Analyze first (summary.json, frontier.json, the traces), as the skill describes.
@@ -302,7 +344,83 @@ A directory you leave unchanged or broken is re-proposed by a separate session, 
 """
 
 
-def _run_openhands(workspace: Path, instructions: str, skill_dir: Path) -> None:
+# ----------------------------------------------------------------------------------------- free parent choice
+def eligible_parents(cand_root: Path) -> dict[str, dict]:
+    """The parent menu: candidates/parents.json rows marked eligible whose harness is on disk (hfloop writes it)."""
+    try:
+        doc = json.loads((cand_root / "parents.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return {str(r["candidate"]): r for r in doc.get("candidates", [])
+            if r.get("eligible", True) and (cand_root / str(r["candidate"]) / "harness" / "pyproject.toml").exists()}
+
+
+def resolve_parent(cand_unit: Path, eligible: dict[str, dict], default: str) -> tuple[str, str]:
+    """(parent tag, reason) from <tag>/parent.json; `default` when it is missing or names no eligible candidate.
+    parent.json is rewritten with the resolved choice (and what was asked for, on a fallback)."""
+    f = cand_unit / "parent.json"
+    try:
+        asked = json.loads(f.read_text())
+    except (OSError, ValueError):
+        asked = {}
+    want = str(asked.get("parent") or "").strip().strip("/").removesuffix("/harness")
+    reason = str(asked.get("reason") or "")
+    if want in eligible and want != cand_unit.name:
+        out = {"parent": want, "reason": reason}
+    else:
+        why = "no parent.json" if not asked else f"{want or '(empty)'} is not on the parent menu"
+        out = {"parent": default, "reason": reason, "fallback": f"{why}; used the current reference",
+               "requested": want or None}
+    f.write_text(json.dumps(out, indent=1))
+    return out["parent"], out.get("fallback") or reason
+
+
+def choose_note(tags: list[str], reference: str) -> str:
+    """Step 1 of a free-parent session: analyze, then pick a parent per candidate. Overrides the instructions'
+    "build on the frontier-best"."""
+    files = ", ".join(f"`./{t}/parent.json`" for t in tags)
+    return f"""
+
+## Parent selection: you choose what to build on (step 1 of 2)
+This overrides "You build ON the frontier-best harness" above. You may build on ANY candidate
+listed as `eligible` in `./parents.json`, not only the current reference (`{reference}`).
+Each row there is one candidate: its `parent`, `status` (accepted = was a reference;
+rejected = did not pass the val gate), what the val gate measured against the reference it
+was raced against (`gate.d_points` +- `gate.se_points` on `gate.n_tasks` tasks, `t`, the
+`look` it stopped at), `val` / `val_est` (its val score, or an estimate of it, in points, on
+one scale for every row), and its train-sample run (`evidence.score`, traces under
+`evidence.traces` = `<candidate>/eval_after/`). Read the candidates' harness code,
+`CANDIDATE.md` and traces, not only the numbers.
+
+How the choice is judged: whatever parent you pick, your candidate is raced against the
+CURRENT reference `{reference}` on val and accepted only if it is significantly better. A
+rejected candidate can still be the right parent: its idea may have helped one failure mode
+and cost another (fix the cost), or the gate may have stopped it early on few tasks (wide
+se). A small d within the noise is no evidence either way. Pick the parent from which your
+ONE change is most likely to end up significantly better than `{reference}`.
+
+Now analyze, then write {files} as
+  {{"parent": "<candidate tag>", "reason": "<one or two sentences: why this parent>"}}
+and END YOUR TURN. Do not create or edit any `harness/` directory in this step: the loop
+copies the chosen parent's harness into place and then asks you to make your change.
+"""
+
+
+def implement_note(chosen: dict[str, tuple[str, str]]) -> str:
+    """Step 2 of a free-parent session: the chosen parents are in place."""
+    lines = "\n".join(f"  - `./{t}/harness/` now holds a copy of `{p}`'s harness"
+                      + (f" (fallback: {why})" if "used the current reference" in why else "")
+                      for t, (p, why) in chosen.items())
+    return f"""## Step 2 of 2: make your change
+{lines}
+Make the change you planned on top of it, exactly as the instructions say (one mechanism,
+minimal and additive, the package must still import), and write `CANDIDATE.md` in the
+harness directory, naming the parent you built on and why.
+"""
+
+
+def _run_openhands(workspace: Path, instructions: str, skill_dir: Path,
+                   then: Callable[[], str | None] | None = None) -> None:
     # Lazy import: only the actual proposal needs the SDK (env must provide it).
     from openhands.sdk import LLM, Agent, AgentContext, Conversation, LocalWorkspace, Tool
     from openhands.sdk.skills.skill import Skill
@@ -337,6 +455,10 @@ def _run_openhands(workspace: Path, instructions: str, skill_dir: Path) -> None:
     conversation = Conversation(agent=agent, workspace=LocalWorkspace(working_dir=str(workspace)))
     conversation.send_message(instructions)
     conversation.run()
+    follow = then() if then is not None else None   # free parent: materialize the choice, then step 2
+    if follow:
+        conversation.send_message(follow)
+        conversation.run()
 
 
 def _py_files(root: Path) -> list[Path]:
@@ -394,15 +516,23 @@ def main() -> int:
             sys.exit("[propose] a joint session (MHO_PROPOSE_TAGS) is harness-only")
         return _main_joint(cand_root, tag, tags)
     cand_unit.mkdir(parents=True, exist_ok=True)
-    if kind == "harness":
-        _materialize_from(parent, harness_dst)    # accumulate: build on the frontier-best
     note = sibling_note(tag, os.environ.get("MHO_PROPOSE_SIBLING", "1/1"))
     if note:
         print(f"[propose] sibling {os.environ.get('MHO_PROPOSE_SIBLING')}: "
               f"{note.split('Your focus: ')[1].splitlines()[0]}", flush=True)
-    if kind == "harness":
-        note = target_note(tag) + note
-    _run_openhands(cand_root, _build_instructions(_instructions_md(kind), note), _skill_dir(kind))
+    free = (kind == "harness" and os.environ.get("MHO_PARENT_MODE", "best") == "free"
+            and len(eligible_parents(cand_root)) > 1)
+    if free:
+        _free_session(cand_root, [tag], {tag: paths},
+                      _build_instructions(_instructions_md(kind), target_note(tag, True) + note), _skill_dir(kind))
+        parent = paths["parent"]
+    else:
+        if kind == "harness":
+            _materialize_from(parent, harness_dst)    # accumulate: build on the frontier-best
+            note = target_note(tag) + note
+            if paths["best"]:
+                (cand_unit / "parent.json").write_text(json.dumps({"parent": paths["best"], "reason": "reference"}))
+        _run_openhands(cand_root, _build_instructions(_instructions_md(kind), note), _skill_dir(kind))
 
     if kind == "model":
         from mho.optimizer import model_spec
@@ -455,21 +585,25 @@ def _main_joint(cand_root: Path, base: str, tags: list[str]) -> int:
     units = [cand_root / t for t in tags]
     paths = {t: _derive_paths(u / "harness") for t, u in zip(tags, units)}
     parent = paths[tags[0]]["parent"]
+    free = os.environ.get("MHO_PARENT_MODE", "best") == "free" and len(eligible_parents(cand_root)) > 1
     for u in units:
         (u / "propose.json").unlink(missing_ok=True)
-        _materialize_from(parent, u / "harness")
-    print(f"[propose] joint session: {len(tags)} candidates {', '.join(tags)} from {parent}",
-          flush=True)
+        if not free:
+            _materialize_from(parent, u / "harness")
+    print(f"[propose] joint session: {len(tags)} candidates {', '.join(tags)} "
+          + ("(free parent choice)" if free else f"from {parent}"), flush=True)
     try:
-        _run_openhands(cand_root, _build_instructions(_instructions_md("harness"),
-                                                      joint_note(base, tags)),
-                       _skill_dir("harness"))
+        msg = _build_instructions(_instructions_md("harness"), joint_note(base, tags, free))
+        if free:
+            _free_session(cand_root, tags, paths, msg, _skill_dir("harness"))
+        else:
+            _run_openhands(cand_root, msg, _skill_dir("harness"))
     except Exception as e:   # a crash part way still keeps the candidates already written
         import traceback
         traceback.print_exc()
         print(f"[propose] joint session ended with an error ({e!r}); checking what it wrote",
               file=sys.stderr, flush=True)
-    results = {t: _check_harness(u, parent, paths[t]) for t, u in zip(tags, units)}
+    results = {t: _check_harness(u, paths[t]["parent"], paths[t]) for t, u in zip(tags, units)}
     good = [t for t, (ok, _, _) in results.items() if ok]
     print(f"[propose] joint session: {len(good)}/{len(tags)} valid"
           + (f" ({', '.join(good)})" if good else ""), flush=True)

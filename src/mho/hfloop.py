@@ -16,6 +16,19 @@ proposer (mho.optimizer.agent via scripts/optimize/propose.sh) on the harnessfor
 Two proposals that both pass in one round: only the winner is accepted (their combination was never tested); the
 other's idea can be re-proposed on top of the new reference.
 
+Parent selection (`parent_selection`). "best" (the default, the original loop): every proposal is a copy of the
+current reference plus one change, so changes accumulate on the incumbent. "free" (meta-harness): the proposer reads
+candidates/parents.json -- every candidate that reached the gate, with the gate's paired estimate vs the reference it
+was raced against (d +- se, t, look, tasks seen), a val estimate on one scale, and its train-sample evidence -- and
+picks ANY of them as the parent (writes candidates/<tag>/parent.json; the proposer agent then copies that harness and
+makes its change). No heuristic picks the parent. What becomes the reference is still decided only by statistics:
+whatever its parent, a proposal is raced against the CURRENT reference on val with the same spending design, and
+accepted only if it passes. `parent_pool: "not_worse"` additionally hides candidates the gate found significantly
+worse than their reference (t <= -1.645) from the menu. `evidence_scope: "gated"` (the default in free mode) runs
+the train-sample evidence for every gated candidate too, alongside the gate, so a rejected candidate has traces the
+proposer can read before choosing it; their val records are never shown. In free mode an accept does not supersede
+the next round's speculative proposals (they are raced against the new reference as they are).
+
 Overlap (`overlap: true`). The proposer runs on its own endpoint, so it need not wait for the pool:
   - when round r's gate starts, round r+1's proposers start too, on the current reference (speculative: they do not
     see round r's verdicts). If round r accepts nothing, they ARE round r+1's proposals (no proposer wait at all);
@@ -28,6 +41,8 @@ Overlap (`overlap: true`). The proposer runs on its own endpoint, so it need not
 State: <run>/hfloop.json (resumable: a finished step is skipped on restart). Layout:
 
     <run>/candidates/frontier.json, summary.json        proposer inputs (`_best.candidate` = current reference)
+    <run>/candidates/parents.json                         the parent menu (free mode; written every round anyway)
+    <run>/candidates/<tag>/parent.json                    the parent a free-mode proposal chose
     <run>/candidates/<tag>/harness/                       a harness (candidate_0 = the start harness)
     <run>/candidates/<tag>/eval_after/                    evidence trials (harbor layout) of a reference
     <run>/candidates/<tag>/status.json                    accepted / rejected / invalid, with the gate's verdict
@@ -49,6 +64,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -58,6 +74,10 @@ from harnessforge.records import TrialRecord, read_jsonl, write_jsonl
 from harnessforge.stats.reference import Lineage, TopUp, apply_topup
 
 START = "candidate_0"
+PARENT_SELECTION = ("best", "free")
+PARENT_POOL = ("all", "not_worse")
+EVIDENCE_SCOPE = ("reference", "gated")
+WORSE_T = 1.645                        # parent_pool "not_worse": t at or below -this (one-sided 5%) = significantly worse
 
 
 # ----------------------------------------------------------------------------------------------- config / state
@@ -88,6 +108,19 @@ class Config:
     race_poll_s: float = 60.0
     seed: int = 20261123
     overlap: bool = False              # propose round r+1 while round r's gate / top-up runs (see module docstring)
+    parent_selection: str = "best"     # "best": build on the reference; "free": the proposer picks any gated candidate
+    parent_pool: str = "all"           # free mode: "all" gated candidates, or "not_worse" (drop significantly worse)
+    evidence_scope: str | None = None  # "reference" | "gated"; default "gated" in free mode, else "reference"
+
+    def __post_init__(self) -> None:
+        if self.parent_selection not in PARENT_SELECTION:
+            raise ValueError(f"parent_selection {self.parent_selection!r}: choose from {PARENT_SELECTION}")
+        if self.parent_pool not in PARENT_POOL:
+            raise ValueError(f"parent_pool {self.parent_pool!r}: choose from {PARENT_POOL}")
+        if self.evidence_scope is None:
+            self.evidence_scope = "gated" if self.parent_selection == "free" else "reference"
+        if self.evidence_scope not in EVIDENCE_SCOPE:
+            raise ValueError(f"evidence_scope {self.evidence_scope!r}: choose from {EVIDENCE_SCOPE}")
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":
@@ -171,9 +204,11 @@ def frontier_doc(best: str, metric: float | None, history: list[dict[str, Any]])
 
 
 def round_summary(round_: int, ref: str, race: Mapping[str, Any] | None, invalid: Sequence[str],
-                  accepted: str | None) -> dict[str, Any]:
-    """One entry of candidates/summary.json: what each proposal of the round scored at the gate."""
+                  accepted: str | None, parents: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """One entry of candidates/summary.json: what each proposal of the round scored at the gate (d is vs `ref`, the
+    reference it was raced against, whatever its parent was)."""
     states = ((race or {}).get("decisions") or {}).get("states") or {}
+    parents = parents or {}
     cands = {}
     for c, s in states.items():
         acc = s.get("acc") or {}
@@ -181,11 +216,31 @@ def round_summary(round_: int, ref: str, race: Mapping[str, Any] | None, invalid
                     "se_points": _pts(acc.get("se")), "t": acc.get("t"), "reason": s.get("reason")}
     for c in invalid:
         cands[c] = {"verdict": "invalid"}
+    for c in cands:
+        if c in parents:
+            cands[c]["parent"] = parents[c]
     return {"round": round_, "reference": ref, "accepted": accepted, "candidates": cands}
 
 
 def _pts(x: float | None) -> float | None:
     return None if x is None else round(100 * x, 2)
+
+
+def _mean_reward(path: Path) -> tuple[float | None, int]:
+    """(mean reward over finished, scored trials, number of them) of a records file; (None, 0) when absent."""
+    if not path.exists():
+        return None, 0
+    scored = [r.reward or 0.0 for r in read_jsonl(path) if r.finished and r.scored]
+    return (sum(scored) / len(scored) if scored else None), len(scored)
+
+
+def parent_eligible(row: Mapping[str, Any], pool: str) -> bool:
+    """Whether a gated candidate is on the parent menu: always under "all"; under "not_worse" unless the gate found
+    it significantly worse than the reference it was raced against. References are always eligible."""
+    if pool == "all" or row.get("status") == "accepted" or row.get("candidate") == START:
+        return True
+    t = (row.get("gate") or {}).get("t")
+    return t is None or t > -WORSE_T
 
 
 # ----------------------------------------------------------------------------------------------- the loop
@@ -215,12 +270,13 @@ class Loop:
         return self.run / "ref" / tag
 
     # -- evals
-    def request(self, run_id: str, cands: Mapping[str, Path], tasks: Sequence[str], trials: int) -> Path:
+    def request(self, run_id: str, cands: Mapping[str, Path], tasks: Sequence[str], trials: int,
+                concurrency: int | None = None) -> Path:
         out = self.run / "evals"
         req = {"run_id": run_id, "candidates": [{"id": c, "harness_dir": str(h)} for c, h in cands.items()],
                "tasks": list(tasks), "dataset": self.cfg.dataset, "trials": trials, "endpoint": self.endpoint,
                "policy": self.cfg.policy,
-               "concurrency": per_candidate_concurrency(self.cfg.total_concurrency, len(cands)),
+               "concurrency": concurrency or per_candidate_concurrency(self.cfg.total_concurrency, len(cands)),
                "out_dir": str(out), "platoon": self.cfg.platoon, "site": self.cfg.site,
                "options": dict(self.cfg.request_options)}
         p = out / f"{run_id}.request.json"
@@ -234,11 +290,11 @@ class Loop:
         return bool((_read_json(self.evals_dir(run_id) / "status.json", {}) or {}).get("done"))
 
     def run_evals(self, run_id: str, cands: Mapping[str, Path], tasks: Sequence[str], trials: int,
-                  harbor_export: Path | None = None) -> Path:
+                  harbor_export: Path | None = None, concurrency: int | None = None) -> Path:
         if self.evals_done(run_id):
             log(f"evals {run_id}: done earlier")
             return self.evals_dir(run_id)
-        req = self.request(run_id, cands, tasks, trials)
+        req = self.request(run_id, cands, tasks, trials, concurrency)
         cmd = [self.py, "-m", "harnessforge.evals", "run", str(req), "--poll", "30"]
         if harbor_export is not None:
             cmd += ["--harbor-export", str(harbor_export)]
@@ -279,6 +335,89 @@ class Loop:
         # candidate id "eval_after": harbor export writes <dest>/eval_after/<task>__r<k>/ (the proposer's input)
         self.run_evals(rid, {"eval_after": self.harness(ref)}, tasks, self.cfg.evidence_trials, harbor_export=dest)
 
+    @property
+    def free(self) -> bool:
+        return self.cfg.parent_selection == "free"
+
+    def parent_of(self, tag: str, base: str) -> str:
+        """The parent a proposal was built on: the one it chose (free mode, <tag>/parent.json) when that harness
+        exists, else `base` (the reference the round was started on)."""
+        if self.free:
+            p = str((_read_json(self.cands / tag / "parent.json", {}) or {}).get("parent") or "")
+            if p and p != tag and (self.harness(p) / "pyproject.toml").exists():
+                return p
+        return base
+
+    def candidate_evidence(self, round_: int, tags: Sequence[str]) -> None:
+        """evidence_scope "gated": the train-sample evidence (round `round_`'s screen sample, as the reference's)
+        for each gated candidate that has none, into <tag>/eval_after/ -- the traces a free-mode proposer reads
+        before choosing it as a parent. Runs alongside the gate; a failure only costs that candidate its traces."""
+        todo = [t for t in tags if not any((self.cands / t / "eval_after").glob("*/result.json"))]
+        if not todo:
+            return
+        tasks = evidence_tasks(self.cfg.screen_tasks, self.cfg.evidence_tasks, self.cfg.seed, round_)
+        conc = max(1, min(len(tasks), self.cfg.total_concurrency // (len(todo) + 1)))
+
+        def one(t: str) -> None:
+            try:
+                self.run_evals(f"evidence-r{round_}-{t}", {"eval_after": self.harness(t)}, tasks,
+                               self.cfg.evidence_trials, harbor_export=self.cands / t, concurrency=conc)
+            except Exception as e:  # noqa: BLE001
+                log(f"evidence for {t} failed ({e!r}); it stays on the parent menu without traces")
+
+        with ThreadPoolExecutor(max_workers=len(todo)) as ex:
+            list(ex.map(one, todo))
+
+    def write_parents(self) -> None:
+        """candidates/parents.json: the start harness plus every candidate that reached the gate, with what the gate
+        said about it (vs the reference it was raced against), its val score / estimate on one scale (points), and
+        its train-sample evidence. `eligible` marks the parent menu under `parent_pool`."""
+        def val(tag: str | None) -> float | None:
+            return _mean_reward(self.ref_side(tag) / "records.jsonl")[0] if tag else None
+
+        def evidence(tag: str) -> dict[str, Any]:
+            n_tot, s_tot = 0, 0.0
+            for f in sorted((self.run / "evals").glob(f"evidence-r*-{tag}/records.jsonl")):
+                m, n = _mean_reward(f)
+                if m is not None:
+                    n_tot, s_tot = n_tot + n, s_tot + m * n
+            has = any((self.cands / tag / "eval_after").glob("*/result.json"))
+            return {"traces": f"{tag}/eval_after/" if has else None, "trials": n_tot,
+                    "score": _pts(s_tot / n_tot) if n_tot else None}
+
+        v0 = val(START)
+        rows = [{"candidate": START, "round": 0, "parent": None, "status": "accepted", "val": _pts(v0),
+                 "val_est": _pts(v0), "gate": None, "evidence": evidence(START)}]
+        for r in sorted(self.state["rounds"], key=int):
+            rs = self.state["rounds"][r]
+            race = _read_json(self.run / "rounds" / r / "race.json", {}) or {}
+            states = (race.get("decisions") or {}).get("states") or {}
+            against = rs.get("reference_before")
+            base_v = val(against)
+            for c, s in states.items():
+                acc = s.get("acc") or {}
+                status = (_read_json(self.cands / c / "status.json", {}) or {}).get("status") or "gated"
+                d, own = acc.get("d"), val(c)
+                rows.append({
+                    "candidate": c, "round": int(r), "parent": (rs.get("parents") or {}).get(c, rs.get("base")),
+                    "status": status, "raced_against": against,
+                    "gate": {"verdict": s.get("verdict"), "look": s.get("look"), "n_tasks": acc.get("n"),
+                             "d_points": _pts(d), "se_points": _pts(acc.get("se")), "t": acc.get("t")},
+                    "val": _pts(own),
+                    "val_est": _pts(own) if own is not None else (
+                        _pts(base_v + d) if base_v is not None and d is not None else None),
+                    "evidence": evidence(c)})
+        for row in rows:
+            row["eligible"] = parent_eligible(row, self.cfg.parent_pool)
+        _atomic_json(self.cands / "parents.json", {
+            "reference": self.state["reference"], "parent_selection": self.cfg.parent_selection,
+            "parent_pool": self.cfg.parent_pool,
+            "how_to_read": ("gate.d_points +- gate.se_points: the candidate minus `raced_against` on the first "
+                            "gate.n_tasks val tasks (paired); t = d/se. val: the full val score (references only). "
+                            "val_est: val, else raced_against's val + d (one scale for all rows; noisy when n_tasks "
+                            "is small). evidence: the train-sample run whose traces are in evidence.traces."),
+            "candidates": rows})
+
     def tags(self, round_: int) -> list[str]:
         return [f"candidate_{round_}_{k}" for k in range(1, self.cfg.proposals + 1)]
 
@@ -290,11 +429,13 @@ class Loop:
         """Launch round `round_`'s K proposers on reference `base` (frontier.json must already name it); a tag whose
         proposal finished earlier is not relaunched. Proposals built on another base are superseded first."""
         rs = self.state["rounds"].setdefault(str(round_), {})
-        if rs.get("base") not in (None, base):
+        if not self.free and rs.get("base") not in (None, base):
             self.supersede(round_, f"built on {rs['base']}, reference is now {base}")
         rs["base"] = base
         rs.setdefault("propose_started_at", time.time())
         self.save()
+        if self.free:
+            self.write_parents()
         K = self.cfg.proposals
         procs = {}
         for k, tag in enumerate(self.tags(round_), 1):
@@ -302,7 +443,7 @@ class Loop:
                 continue
             env = {**os.environ, **self.cfg.propose_env, "MHO_RUN_DIR": str(self.run), "MHO_TAG": tag,
                    "MHO_PROPOSE_KIND": "harness", "MHO_PROPOSE_SIBLING": f"{k}/{K}",
-                   "MICRO_SCAFFOLD_BASE": str(self.harness(START))}
+                   "MICRO_SCAFFOLD_BASE": str(self.harness(START)), "MHO_PARENT_MODE": self.cfg.parent_selection}
             (self.cands / tag).mkdir(parents=True, exist_ok=True)
             out = open(self.cands / tag / "propose.log", "ab")
             procs[tag] = (self.popen(self.cfg.propose_cmd, env=env, stdout=out, stderr=subprocess.STDOUT,
@@ -325,16 +466,18 @@ class Loop:
         rs = self.state["rounds"].setdefault(str(round_), {})
         rs["propose_finished_at"] = time.time()
         valid, invalid = [], []
-        parent = self.harness(pend["base"])
+        parents = rs.setdefault("parents", {})
         for tag in self.tags(round_):
             h = self.harness(tag)
             prior = h / "eval_prior"
             if prior.is_dir():            # the proposer's staged evidence: keep it out of the installed harness
                 os.replace(prior, self.cands / tag / "eval_prior")
-            ok = (h / "pyproject.toml").exists() and _differs(h, parent)
+            parents[tag] = self.parent_of(tag, pend["base"])
+            ok = (h / "pyproject.toml").exists() and _differs(h, self.harness(parents[tag]))
             (valid if ok else invalid).append(tag)
             if not ok:
-                _atomic_json(self.cands / tag / "status.json", {"status": "invalid", "round": round_})
+                _atomic_json(self.cands / tag / "status.json",
+                             {"status": "invalid", "round": round_, "parent": parents[tag]})
         return valid, invalid
 
     def supersede(self, round_: int, why: str) -> None:
@@ -364,7 +507,7 @@ class Loop:
         if not self.cfg.overlap or round_ > self.cfg.rounds or round_ in self.pending:
             return
         rs = self.state["rounds"].get(str(round_), {})
-        if "proposals" in rs and rs.get("base") == base:
+        if "proposals" in rs and (self.free or rs.get("base") == base):
             return
         log(f"overlap: round {round_} proposers start now on {base}")
         self.pending[round_] = self.start_proposers(round_, base)
@@ -373,7 +516,7 @@ class Loop:
         rs = self.state["rounds"].get(str(round_), {})
         summ = _read_json(self.cands / "summary.json", []) or []
         summ = [s for s in summ if s.get("round") != round_] + [round_summary(
-            round_, rs.get("reference_before", ""), race, rs.get("invalid", []), accepted)]
+            round_, rs.get("reference_before", ""), race, rs.get("invalid", []), accepted, rs.get("parents"))]
         _atomic_json(self.cands / "summary.json", summ)
 
     def gate(self, round_: int, valid: Sequence[str]) -> dict[str, Any]:
@@ -409,9 +552,11 @@ class Loop:
     def accept(self, round_: int, race: Mapping[str, Any]) -> str | None:
         st = race["decisions"]
         winner = st.get("winner")
+        parents = self.state["rounds"].get(str(round_), {}).get("parents") or {}
         for c, s in st["states"].items():
             status = "accepted" if c == winner else "rejected"
-            _atomic_json(self.cands / c / "status.json", {"status": status, "round": round_, "gate": s})
+            _atomic_json(self.cands / c / "status.json",
+                         {"status": status, "round": round_, "gate": s, "parent": parents.get(c)})
         if not winner:
             return None
         rid = f"gate-r{round_}"
@@ -428,7 +573,8 @@ class Loop:
             # the speculative round-r+1 proposals were built on the old reference: redo them on the winner, now,
             # so they run during the top-up (evidence first: it is what the proposer reads)
             # (start_proposers supersedes the ones on file; on a restart nothing of them is running)
-            if nxt in self.pending and self.pending[nxt]["base"] != winner:
+            # (free mode: they chose their own parents, so they stay and are raced against the winner as they are)
+            if not self.free and nxt in self.pending and self.pending[nxt]["base"] != winner:
                 self.supersede(nxt, f"round {round_} accepted {winner}")
             self.ensure_evidence(nxt, winner)
             est = (st["states"][winner].get("acc") or {}).get("B")
@@ -436,6 +582,7 @@ class Loop:
                          {**frontier_doc(winner, est, [*self.state["history"], {"accepted": winner}]),
                           "_provisional": "gate estimate; the full val records land after the top-up"})
             self.write_summary(round_, race, winner)
+            self.write_parents()
             self.start_ahead(nxt, winner)
         top: list[TrialRecord] = []
         for k, tasks in topup_groups(plan).items():
@@ -472,9 +619,9 @@ class Loop:
         self.ensure_reference()
         self.ensure_evidence(r)
         ref = self.state["reference"]
-        if "proposals" not in rs or rs.get("base", ref) != ref:
+        if "proposals" not in rs or (not self.free and rs.get("base", ref) != ref):
             pend = self.pending.pop(r, None)
-            if pend is None or pend["base"] != ref:
+            if pend is None or (not self.free and pend["base"] != ref):
                 pend = self.start_proposers(r, ref)
             else:
                 log(f"round {r}: using the proposals started ahead on {ref}")
@@ -483,11 +630,18 @@ class Loop:
             self.save()
         if "accepted" not in rs:
             self.start_ahead(r + 1, ref)     # overlap: next round's proposers run during this gate
-        race = self.gate(r, rs["proposals"]) if rs["proposals"] else None
+        if self.cfg.evidence_scope == "gated" and rs["proposals"]:
+            with ThreadPoolExecutor(max_workers=1) as ex:   # the candidates' train-sample traces, alongside the gate
+                ev = ex.submit(self.candidate_evidence, r, rs["proposals"])
+                race = self.gate(r, rs["proposals"])
+                ev.result()
+        else:
+            race = self.gate(r, rs["proposals"]) if rs["proposals"] else None
         if "accepted" not in rs:
             rs["accepted"] = self.accept(r, race) if race else None
             self.save()
         self.write_summary(r, race, rs["accepted"])
+        self.write_parents()
         log(f"round {r} done: accepted {rs['accepted']}")
 
     def drive(self) -> None:
