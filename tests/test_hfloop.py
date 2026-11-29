@@ -508,3 +508,45 @@ def test_instructions_render_per_parent_mode(tmp_path):
         agent.render_instructions(raw, "tournament")
     model_md = Path(agent.__file__).parent / "propose-model" / "instructions.md"
     assert agent.render_instructions(model_md.read_text(), "free") == model_md.read_text()   # no blocks: unchanged
+
+
+def test_invalid_proposals_record_why(tmp_path):
+    import shutil
+    _start(tmp_path)
+    loop = Loop(cfg(tmp_path, proposals=4, propose_cmd=["true"], propose_timeout_s=60), "http://ep",
+                runner=FakeEvals())
+    loop.ensure_reference()
+    outcome = {"candidate_1_1": 0, "candidate_1_2": "timeout", "candidate_1_3": 0, "candidate_1_4": 1}
+
+    class P:
+        def __init__(self, cmd, env, **kw):
+            self.tag = tag = env["MHO_TAG"]
+            h = loop.harness(tag)
+            shutil.copytree(loop.harness(START), h)
+            if tag != "candidate_1_3":
+                (h / "src" / "fix.py").write_text("# a change\n")       # 1_2 / 1_4 change code but do not finish
+            (h / "CANDIDATE.md").write_text("idea\n")                   # 1_3: rationale only
+            if tag == "candidate_1_4":
+                (loop.cands / tag / "propose.json").write_text(json.dumps({"ok": False, "reason": "x.py does not parse"}))
+
+        def wait(self, timeout=None):
+            if outcome[self.tag] == "timeout":
+                raise subprocess.TimeoutExpired("x", timeout)
+            return outcome[self.tag]
+
+        def kill(self):
+            pass
+
+    loop.popen = P
+    valid, invalid = loop.propose(1)
+    assert valid == ["candidate_1_1"]
+    why = loop.state["rounds"]["1"]["invalid_reasons"]
+    assert why["candidate_1_2"].startswith("proposer timed out after 60s")
+    assert why["candidate_1_3"] == f"no code change from its parent {START}"
+    assert why["candidate_1_4"] == "proposer exited 1: x.py does not parse"
+    st = json.loads((loop.cands / "candidate_1_2" / "status.json").read_text())
+    assert st["status"] == "invalid" and st["reason"] == why["candidate_1_2"]
+    loop.state["rounds"]["1"]["invalid"] = invalid
+    loop.write_summary(1, None, None)
+    row = json.loads((loop.cands / "summary.json").read_text())[0]["candidates"]["candidate_1_3"]
+    assert row == {"verdict": "invalid", "reason": why["candidate_1_3"], "parent": START}

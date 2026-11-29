@@ -204,7 +204,8 @@ def frontier_doc(best: str, metric: float | None, history: list[dict[str, Any]])
 
 
 def round_summary(round_: int, ref: str, race: Mapping[str, Any] | None, invalid: Sequence[str],
-                  accepted: str | None, parents: Mapping[str, str] | None = None) -> dict[str, Any]:
+                  accepted: str | None, parents: Mapping[str, str] | None = None,
+                  invalid_reasons: Mapping[str, str] | None = None) -> dict[str, Any]:
     """One entry of candidates/summary.json: what each proposal of the round scored at the gate (d is vs `ref`, the
     reference it was raced against, whatever its parent was)."""
     states = ((race or {}).get("decisions") or {}).get("states") or {}
@@ -216,6 +217,8 @@ def round_summary(round_: int, ref: str, race: Mapping[str, Any] | None, invalid
                     "se_points": _pts(acc.get("se")), "t": acc.get("t"), "reason": s.get("reason")}
     for c in invalid:
         cands[c] = {"verdict": "invalid"}
+        if (invalid_reasons or {}).get(c):
+            cands[c]["reason"] = invalid_reasons[c]
     for c in cands:
         if c in parents:
             cands[c]["parent"] = parents[c]
@@ -467,18 +470,42 @@ class Loop:
         rs["propose_finished_at"] = time.time()
         valid, invalid = [], []
         parents = rs.setdefault("parents", {})
+        reasons = rs.setdefault("invalid_reasons", {})
         for tag in self.tags(round_):
             h = self.harness(tag)
             prior = h / "eval_prior"
             if prior.is_dir():            # the proposer's staged evidence: keep it out of the installed harness
                 os.replace(prior, self.cands / tag / "eval_prior")
             parents[tag] = self.parent_of(tag, pend["base"])
-            ok = (h / "pyproject.toml").exists() and _differs(h, self.harness(parents[tag]))
-            (valid if ok else invalid).append(tag)
-            if not ok:
+            why = self.invalid_reason(tag, parents[tag])
+            (invalid if why else valid).append(tag)
+            reasons.pop(tag, None)
+            if why:
+                reasons[tag] = why
+                log(f"propose {tag}: invalid ({why})")
                 _atomic_json(self.cands / tag / "status.json",
-                             {"status": "invalid", "round": round_, "parent": parents[tag]})
+                             {"status": "invalid", "round": round_, "parent": parents[tag], "reason": why})
+        self.save()
         return valid, invalid
+
+    def invalid_reason(self, tag: str, parent: str) -> str | None:
+        """Why a proposal is not a candidate (None = valid). A proposer that timed out or exited nonzero is invalid
+        even when it left edits behind: they were never validated (the agent's own check, propose.json, runs only
+        when it finishes). Edits to CANDIDATE.md alone are no change."""
+        h = self.harness(tag)
+        rc = (_read_json(self.cands / tag / "proposed.json", {}) or {}).get("rc")
+        check = _read_json(self.cands / tag / "propose.json", {}) or {}
+        if rc == "timeout":
+            return f"proposer timed out after {self.cfg.propose_timeout_s:.0f}s"
+        if rc not in (0, None):
+            return f"proposer exited {rc}" + (f": {check['reason']}" if check.get("reason") else "")
+        if not (h / "pyproject.toml").exists():
+            return "no installable harness (pyproject.toml missing)"
+        if check and not check.get("ok", True):
+            return f"proposer's check failed: {check.get('reason')}"
+        if not _differs(h, self.harness(parent)):
+            return f"no code change from its parent {parent}"
+        return None
 
     def supersede(self, round_: int, why: str) -> None:
         """Drop round `round_`'s proposals (speculative ones built on a reference that changed): kill any still
@@ -516,7 +543,8 @@ class Loop:
         rs = self.state["rounds"].get(str(round_), {})
         summ = _read_json(self.cands / "summary.json", []) or []
         summ = [s for s in summ if s.get("round") != round_] + [round_summary(
-            round_, rs.get("reference_before", ""), race, rs.get("invalid", []), accepted, rs.get("parents"))]
+            round_, rs.get("reference_before", ""), race, rs.get("invalid", []), accepted, rs.get("parents"),
+            rs.get("invalid_reasons"))]
         _atomic_json(self.cands / "summary.json", summ)
 
     def gate(self, round_: int, valid: Sequence[str]) -> dict[str, Any]:
@@ -670,7 +698,8 @@ def _kill(p: Any) -> None:
 
 
 def _differs(a: Path, b: Path) -> bool:
-    p = subprocess.run(["diff", "-rq", "-x", "__pycache__", "-x", ".git", "-x", "eval_prior", str(a), str(b)],
+    p = subprocess.run(["diff", "-rq", "-x", "__pycache__", "-x", ".git", "-x", "eval_prior", "-x", "CANDIDATE.md",
+                        str(a), str(b)],
                        capture_output=True, text=True)
     return p.returncode == 1
 
