@@ -471,7 +471,7 @@ def test_agent_free_session_two_steps(tmp_path, monkeypatch):
 
     monkeypatch.setattr(agent, "_run_openhands", fake_run)
     assert agent._free_session(root, tags, paths, "INSTR", tmp_path)
-    assert "you choose what to build on" in seen["step1"] and "`candidate_0`" in seen["step1"]
+    assert "Step 1 of 2: choose your parent" in seen["step1"] and "`candidate_0`" in seen["step1"]
     assert (root / "candidate_2_1" / "harness" / "src" / "a.py").read_text() == "x = 11\n"
     assert paths["candidate_2_1"]["parent"] == root / "candidate_1_1" / "harness"
     fb = json.loads((root / "candidate_2_2" / "parent.json").read_text())
@@ -488,3 +488,23 @@ def test_agent_free_session_single_parent_is_plain(tmp_path, monkeypatch):
     (root / "parents.json").write_text(json.dumps({"candidates": [{"candidate": START, "eligible": True}]}))
     monkeypatch.setenv("MHO_PARENT_MODE", "free")
     assert not agent._free_session(root, ["candidate_1_1"], {"candidate_1_1": {"best": START}}, "I", tmp_path)
+
+
+def test_instructions_render_per_parent_mode(tmp_path):
+    agent = _agent(tmp_path)
+    md = Path(agent.__file__).parent / "propose-harness" / "instructions.md"
+    raw = md.read_text()
+    original = subprocess.run(["git", "show", "origin/platoon-port:src/mho/optimizer/propose-harness/instructions.md"],
+                              cwd=ROOT, capture_output=True, text=True)
+    best, free = agent.render_instructions(raw, "best"), agent.render_instructions(raw, "free")
+    if original.returncode == 0:
+        assert best == original.stdout                      # best mode: exactly the text the loops used before
+    assert "<!--" not in best and "<!--" not in free
+    assert "You build ON the frontier-best harness" in best and "parents.json" not in best
+    assert "frontier-best harness" not in free and "## Choosing your parent" in free
+    assert "Build on ACCEPTED winners" not in free and "(your parent)" not in free
+    assert agent._build_instructions(md, "", "free") == free
+    with pytest.raises(ValueError):
+        agent.render_instructions(raw, "tournament")
+    model_md = Path(agent.__file__).parent / "propose-model" / "instructions.md"
+    assert agent.render_instructions(model_md.read_text(), "free") == model_md.read_text()   # no blocks: unchanged

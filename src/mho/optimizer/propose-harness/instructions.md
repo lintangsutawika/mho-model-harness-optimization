@@ -12,12 +12,43 @@ optimization information in one place:
 - `<tag>/status.json` -- that candidate's outcome: the same record as its summary row.
 - `<tag>/eval_before/` and `<tag>/eval_after/` -- the real train-sample execution traces
   (result.json + agent transcripts) for each candidate's base (A) and proposed (B) harness.
+<!-- if MHO_PARENT_MODE=free -->
+- `parents.json` -- the parent menu: every candidate you may build on, with what the val
+  gate measured for it (see "Choosing your parent" below).
+<!-- endif -->
 
+<!-- if MHO_PARENT_MODE=best -->
 You build ON the frontier-best harness. Your task: add ONE improvement to the CURRENT
 candidate, editing ONLY `./<tag>/harness/` (the installable scaffold with pyproject.toml +
 src/). Treat all OTHER candidates' dirs + `frontier.json` + `summary.json` + `status.json`
 as READ-ONLY reference -- never edit them. Your proposal's diff must be confined to
 `./<tag>/harness/` (or `./<tag>/model_specs/` for a model proposal).
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=free -->
+You choose which harness to build ON: any candidate marked `eligible` in `./parents.json`,
+not only the current best. Your task: pick that parent (step 1), then add ONE improvement to
+the copy of it the loop places in `./<tag>/harness/` (step 2), editing ONLY that directory
+(the installable scaffold with pyproject.toml + src/). Treat all OTHER candidates' dirs +
+`frontier.json` + `summary.json` + `status.json` + `parents.json` as READ-ONLY reference --
+never edit them. Your proposal's diff must be confined to `./<tag>/harness/`.
+
+## Choosing your parent
+Each row of `./parents.json` is one candidate: its own `parent`, its `status` (accepted =
+it was the reference at some point; rejected = it did not pass the val gate), what the val
+gate measured against the reference it was `raced_against` (`gate.d_points` +- `gate.se_points`
+on `gate.n_tasks` val tasks, `t` = d/se, the `look` it stopped at), `val` / `val_est` (its val
+score, or an estimate of it, in points, on one scale for every row), and its train-sample run
+(`evidence.score`, traces under `evidence.traces` = `<candidate>/eval_after/`). Read the
+candidates' harness code, `CANDIDATE.md` and traces, not only the numbers.
+
+How the choice is judged: whatever parent you pick, your candidate is raced against the
+CURRENT reference (`frontier.json` -> `_best.candidate`) on val and accepted only if it is
+significantly better. A rejected candidate can still be the right parent: its idea may have
+helped one failure mode and cost another (fix the cost), or the gate may have stopped it
+early on few tasks (wide se). A small d within the noise is no evidence either way. Pick the
+parent from which your ONE change is most likely to end up significantly better than the
+current reference.
+<!-- endif -->
 
 ## HARD CONSTRAINTS (a candidate that violates these will be REJECTED)
 - Make MINIMAL, mostly-ADDITIVE edits for your ONE mechanism. Change only the files that
@@ -43,7 +74,12 @@ candidate vs A = its parent, on the SAME sampled tasks, `subset_seed`), then on 
     agent output tokens.
 A higher score alone is NOT enough: a small gain within the noise is a fail. Several sibling
 candidates are proposed at once; only the one with the strongest train-gate result goes to val.
+<!-- if MHO_PARENT_MODE=best -->
 - `accepted`     -- passed on the train sample and on val: it is the new best (your parent).
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=free -->
+- `accepted`     -- passed on the train sample and on val: it became the reference.
+<!-- endif -->
                     `path` says how ("better" or "cheaper").
 - `val_fail`     -- passed on the train sample, not on val. Its `val` score and `val_gate`
                     show by how much it missed (a val score above the best's can still fail).
@@ -59,8 +95,14 @@ details; rows that reached val also have `val` and `val_gate`.
 **AVOID REPEATING PRIOR ATTEMPTS.** Your proposed mechanism MUST be **novel** -- it must
 not re-propose the same underlying fix that already appears in `./summary.json` or in a
 prior candidate's harness. If an idea is already there and failed (REJECTED), or is a
+<!-- if MHO_PARENT_MODE=best -->
 re-wording of one that was tried, pick a different failure mode. Build on ACCEPTED winners,
 avoid repeating rejected regressions.
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=free -->
+re-wording of one that was tried, pick a different failure mode. Building on a REJECTED
+candidate is allowed, but your change must then be something other than its idea again.
+<!-- endif -->
 
 NOTE on val: you see each candidate's val SCORE (in summary.json / status.json /
 frontier.json) -- that is the signal of which ideas actually held up and were accepted. You
@@ -69,6 +111,14 @@ do NOT see val tasks or traces: the only execution traces you get are the train-
 ../evaluation/), and do not tune toward the val split; aim for changes that help on tasks you
 have never seen.
 
+<!-- if MHO_PARENT_MODE=best -->
 Now: analyze the above, state ONE falsifiable hypothesis, make the single targeted
 general-purpose change (minimal + additive), verify the package still imports, and write
 CANDIDATE.md (hypothesis / changed files / expected effect).
+<!-- endif -->
+<!-- if MHO_PARENT_MODE=free -->
+Now: analyze the above, choose your parent and state ONE falsifiable hypothesis (step 1);
+then make the single targeted general-purpose change on top of that parent (minimal +
+additive), verify the package still imports, and write CANDIDATE.md (parent / hypothesis /
+changed files / expected effect) (step 2).
+<!-- endif -->

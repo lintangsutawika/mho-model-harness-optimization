@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -229,12 +230,27 @@ def _emit_diffs(dst: Path, paths: dict[str, Path]) -> None:
     _write_diff(paths["parent"], dst, diff_dir / "diff_from_parent.patch")
 
 
-def _build_instructions(instructions_md: Path, sibling_note: str = "") -> str:
-    """The full proposer message, read verbatim from the kind's instructions.md. Prior results
-    are MOUNTED under eval_prior/ in the workspace (see _stage_prior_results), so the message
-    only points the agent at them -- nothing is inlined here."""
+PARENT_MODES = ("best", "free")
+_MODE_BLOCK = re.compile(r"<!-- if MHO_PARENT_MODE=(\w+) -->\n(.*?)<!-- endif -->\n", re.S)
+
+
+def render_instructions(text: str, mode: str = "best") -> str:
+    """Keep the `<!-- if MHO_PARENT_MODE=<mode> -->` ... `<!-- endif -->` blocks of `mode`, drop the others' (and
+    every marker). Text outside any block is shared by all modes."""
+    if mode not in PARENT_MODES:
+        raise ValueError(f"MHO_PARENT_MODE {mode!r}: choose from {PARENT_MODES}")
+    for m in _MODE_BLOCK.finditer(text):
+        if m.group(1) not in PARENT_MODES:
+            raise ValueError(f"instructions block for unknown MHO_PARENT_MODE {m.group(1)!r}")
+    return _MODE_BLOCK.sub(lambda m: m.group(2) if m.group(1) == mode else "", text)
+
+
+def _build_instructions(instructions_md: Path, sibling_note: str = "", mode: str = "best") -> str:
+    """The full proposer message, read from the kind's instructions.md with the parent mode's blocks kept (see
+    render_instructions). Prior results are MOUNTED in the workspace, so the message only points the agent at
+    them -- nothing is inlined here."""
     text = instructions_md.read_text() if instructions_md.exists() else ""
-    return text + sibling_note
+    return render_instructions(text, mode) + sibling_note
 
 
 # One direction per sibling (the loop runs --proposals siblings from the same evidence; without
@@ -376,31 +392,15 @@ def resolve_parent(cand_unit: Path, eligible: dict[str, dict], default: str) -> 
 
 
 def choose_note(tags: list[str], reference: str) -> str:
-    """Step 1 of a free-parent session: analyze, then pick a parent per candidate. Overrides the instructions'
-    "build on the frontier-best"."""
+    """Step 1 of a free-parent session: what to write and when to stop (the guidance on choosing is in
+    instructions.md's MHO_PARENT_MODE=free blocks)."""
     files = ", ".join(f"`./{t}/parent.json`" for t in tags)
     return f"""
 
-## Parent selection: you choose what to build on (step 1 of 2)
-This overrides "You build ON the frontier-best harness" above. You may build on ANY candidate
-listed as `eligible` in `./parents.json`, not only the current reference (`{reference}`).
-Each row there is one candidate: its `parent`, `status` (accepted = was a reference;
-rejected = did not pass the val gate), what the val gate measured against the reference it
-was raced against (`gate.d_points` +- `gate.se_points` on `gate.n_tasks` tasks, `t`, the
-`look` it stopped at), `val` / `val_est` (its val score, or an estimate of it, in points, on
-one scale for every row), and its train-sample run (`evidence.score`, traces under
-`evidence.traces` = `<candidate>/eval_after/`). Read the candidates' harness code,
-`CANDIDATE.md` and traces, not only the numbers.
-
-How the choice is judged: whatever parent you pick, your candidate is raced against the
-CURRENT reference `{reference}` on val and accepted only if it is significantly better. A
-rejected candidate can still be the right parent: its idea may have helped one failure mode
-and cost another (fix the cost), or the gate may have stopped it early on few tasks (wide
-se). A small d within the noise is no evidence either way. Pick the parent from which your
-ONE change is most likely to end up significantly better than `{reference}`.
-
-Now analyze, then write {files} as
-  {{"parent": "<candidate tag>", "reason": "<one or two sentences: why this parent>"}}
+## Step 1 of 2: choose your parent
+The current reference (what your candidate will be raced against) is `{reference}`. Analyze,
+then write {files} as
+  {{"parent": "<candidate tag from parents.json>", "reason": "<one or two sentences>"}}
 and END YOUR TURN. Do not create or edit any `harness/` directory in this step: the loop
 copies the chosen parent's harness into place and then asks you to make your change.
 """
@@ -524,7 +524,8 @@ def main() -> int:
             and len(eligible_parents(cand_root)) > 1)
     if free:
         _free_session(cand_root, [tag], {tag: paths},
-                      _build_instructions(_instructions_md(kind), target_note(tag, True) + note), _skill_dir(kind))
+                      _build_instructions(_instructions_md(kind), target_note(tag, True) + note, "free"),
+                      _skill_dir(kind))
         parent = paths["parent"]
     else:
         if kind == "harness":
@@ -593,7 +594,8 @@ def _main_joint(cand_root: Path, base: str, tags: list[str]) -> int:
     print(f"[propose] joint session: {len(tags)} candidates {', '.join(tags)} "
           + ("(free parent choice)" if free else f"from {parent}"), flush=True)
     try:
-        msg = _build_instructions(_instructions_md("harness"), joint_note(base, tags, free))
+        msg = _build_instructions(_instructions_md("harness"), joint_note(base, tags, free),
+                                  "free" if free else "best")
         if free:
             _free_session(cand_root, tags, paths, msg, _skill_dir("harness"))
         else:
