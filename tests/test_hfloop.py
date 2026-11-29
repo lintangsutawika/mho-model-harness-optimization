@@ -461,7 +461,7 @@ def test_agent_free_session_two_steps(tmp_path, monkeypatch):
     paths = {t: {"parent": root / START / "harness", "best": START} for t in tags}
     seen = {}
 
-    def fake_run(ws, msg, skill, then=None):
+    def fake_run(ws, msg, skill, then=None, **kw):
         seen["step1"] = msg
         assert not (root / "candidate_2_1" / "harness").exists()        # nothing materialized before the choice
         (root / "candidate_2_1" / "parent.json").write_text(json.dumps({"parent": "candidate_1_1", "reason": "r"}))

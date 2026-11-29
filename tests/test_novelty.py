@@ -207,7 +207,7 @@ def test_agent_novelty_mode_builds_on_the_slot_parent(tmp_path, monkeypatch):
     monkeypatch.setenv("MICRO_SCAFFOLD_BASE", str(root / START / "harness"))
     seen = {}
 
-    def fake_run(ws, msg, skill, then=None):
+    def fake_run(ws, msg, skill, then=None, **kw):
         seen["msg"] = msg
         (root / "candidate_2_3" / "harness" / "src" / "a.py").write_text("x = 23\n")
 

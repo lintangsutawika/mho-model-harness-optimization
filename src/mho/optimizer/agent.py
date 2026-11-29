@@ -22,6 +22,21 @@ across iterations; each proposer still emits one output.
     MICRO_SCAFFOLD_BASE  the original/immutable base scaffold (for diff_from_base); default
                        scaffold.DEFAULT_BASE when unset.
     OPTIMIZER_MODEL / OPTIMIZER_LLM_API_KEY / OPTIMIZER_LLM_BASE_URL   the proposer LLM
+    OPTIMIZER_MAX_INPUT_TOKENS / OPTIMIZER_MAX_OUTPUT_TOKENS   optional limits for the proposer LLM
+                       (needed for self-hosted models litellm has no model info for)
+    OPTIMIZER_CONDENSE_AT_TOKENS   optional: enable OpenHands' LLMSummarizingCondenser, which
+                       summarizes older history once the conversation passes this many tokens,
+                       and also on a context-window-exceeded error. Unset = no condenser.
+    OPTIMIZER_CONDENSE_MAX_EVENTS / OPTIMIZER_CONDENSE_KEEP_FIRST   condenser event cap (240) and
+                       leading events never summarized (2: system prompt + instructions)
+    OPTIMIZER_LLM_TIMEOUT_S  optional per-call LLM timeout (OpenHands default 300 s; raise it when the
+                       proposer shares a busy self-hosted pool)
+    OPTIMIZER_MAX_ITERATIONS optional agent steps per run (OpenHands default 500)
+    OPTIMIZER_NUDGES   optional: if a session ends (finished, step limit, error) while the candidate
+                       is still unchanged or broken, send up to N follow-up messages telling it to
+                       implement now, and continue the same conversation. Unset/0 = off.
+    OPTIMIZER_STEP_BUDGET    optional: append a working-budget note (about N tool calls; edit early;
+                       read traces instead of re-running task environments) to the instructions.
   out (harness):
     a VALID installable micro-swe-agent snapshot at <RUN>/candidates/<tag>/harness,
     plus two git-format patches in <candidate>/../diff: diff_from_base.patch + diff_from_parent.patch.
@@ -309,7 +324,7 @@ def _novelty_parent(cand_unit: Path, cand_root: Path) -> tuple[str, dict] | None
 
 
 def _free_session(cand_root: Path, tags: list[str], paths: dict[str, dict], instructions: str,
-                  skill_dir: Path) -> bool:
+                  skill_dir: Path, unfinished=None) -> bool:
     """MHO_PARENT_MODE=free: one session picks a parent per tag (step 1), the loop copies each in, the same session
     makes the changes (step 2). Updates paths[tag]["parent"]. False (nothing done) when the menu has at most one
     parent: the caller then runs the plain single-step session on the frontier-best."""
@@ -338,7 +353,7 @@ def _free_session(cand_root: Path, tags: list[str], paths: dict[str, dict], inst
             print(f"[propose] {t}: parent {p}" + (f" ({why})" if why else ""), flush=True)
         return implement_note(chosen)
 
-    _run_openhands(cand_root, instructions + choose_note(tags, default), skill_dir, then)
+    _run_openhands(cand_root, instructions + choose_note(tags, default), skill_dir, then, unfinished=unfinished)
     return True
 
 
@@ -452,8 +467,73 @@ harness directory, naming the parent you built on and why.
 """
 
 
+def _env_int(env, name: str) -> int | None:
+    v = (env.get(name) or "").strip()
+    if not v:
+        return None
+    n = int(v)
+    if n <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {v!r}")
+    return n
+
+
+def _llm_limits(env=os.environ) -> dict:
+    """Optional LLM(max_input_tokens=, max_output_tokens=, timeout=) from the env (unset keys omitted)."""
+    out = {}
+    for key, name in (("max_input_tokens", "OPTIMIZER_MAX_INPUT_TOKENS"),
+                      ("max_output_tokens", "OPTIMIZER_MAX_OUTPUT_TOKENS"),
+                      ("timeout", "OPTIMIZER_LLM_TIMEOUT_S")):
+        n = _env_int(env, name)
+        if n is not None:
+            out[key] = n
+    return out
+
+
+def _condenser_config(env=os.environ) -> dict | None:
+    """LLMSummarizingCondenser kwargs (minus llm), or None when OPTIMIZER_CONDENSE_AT_TOKENS is unset.
+
+    max_tokens triggers a summary before a request would overflow; keep_first keeps the system
+    prompt and the task instructions verbatim so the proposer never loses its brief."""
+    at = _env_int(env, "OPTIMIZER_CONDENSE_AT_TOKENS")
+    if at is None:
+        return None
+    lim = _llm_limits(env)
+    if "max_input_tokens" in lim and at >= lim["max_input_tokens"]:
+        raise ValueError("OPTIMIZER_CONDENSE_AT_TOKENS must be below OPTIMIZER_MAX_INPUT_TOKENS")
+    max_events = _env_int(env, "OPTIMIZER_CONDENSE_MAX_EVENTS") or 240
+    keep_first = int((env.get("OPTIMIZER_CONDENSE_KEEP_FIRST") or "2").strip())
+    if not 0 <= keep_first < max_events // 2 - 1:
+        raise ValueError("OPTIMIZER_CONDENSE_KEEP_FIRST must be >= 0 and leave room below max_events // 2")
+    return {"max_tokens": at, "max_size": max_events, "keep_first": keep_first}
+
+
+def _budget_note(env=os.environ) -> str:
+    """Working-budget paragraph appended to the instructions when OPTIMIZER_STEP_BUDGET is set."""
+    n = _env_int(env, "OPTIMIZER_STEP_BUDGET")
+    if n is None:
+        return ""
+    return (f"\n\n## Working budget\nYou have about {n} tool calls and a wall-clock limit for this session. "
+            f"Spend at most about {n // 3} on analysis, then make your code change; leave the rest for "
+            "checking it imports and writing CANDIDATE.md. A session that ends with the harness unchanged "
+            "produces nothing. Read the recorded traces and logs instead of re-running task environments "
+            "yourself (no servers, port forwards or long scripts from the tasks): those commands time out "
+            "and use up the session.\n")
+
+
+NUDGE = ("Your session stopped, but {what}. Stop analysing now. Implement your best hypothesis as a code "
+         "change in {where}, check that it still imports, write CANDIDATE.md, then finish. Use the terminal "
+         "and file_editor tools directly (skills are already loaded; do not call invoke_skill through the "
+         "terminal).")
+
+
 def _run_openhands(workspace: Path, instructions: str, skill_dir: Path,
-                   then: Callable[[], str | None] | None = None) -> None:
+                   then: Callable[[], str | None] | None = None, unfinished=None) -> None:
+    """Run one proposer conversation. `unfinished()` -> (what, where) | None says whether the candidate
+    still needs work; with OPTIMIZER_NUDGES > 0 the same conversation is resumed with a nudge that many
+    times. An error in the last attempt is re-raised (as before). `then()` (free parent choice): after the
+    first message's run, returns the step-2 message (the chosen parents are in place by then); nudges apply
+    to step 2 only (in step 1 there is no harness to check yet)."""
+    instructions = instructions + _budget_note()
     # Lazy import: only the actual proposal needs the SDK (env must provide it).
     from openhands.sdk import LLM, Agent, AgentContext, Conversation, LocalWorkspace, Tool
     from openhands.sdk.skills.skill import Skill
@@ -464,7 +544,14 @@ def _run_openhands(workspace: Path, instructions: str, skill_dir: Path,
     model = os.environ.get("OPTIMIZER_MODEL", None)
     api_key = os.environ.get("OPTIMIZER_LLM_API_KEY", None)
     base_url = os.environ.get("OPTIMIZER_LLM_BASE_URL", None)
-    llm = LLM(model=model, api_key=api_key, base_url=base_url)
+    llm = LLM(model=model, api_key=api_key, base_url=base_url, **_llm_limits())
+    condenser = None
+    ccfg = _condenser_config()
+    if ccfg is not None:
+        from openhands.sdk.context.condenser import LLMSummarizingCondenser
+        # Same endpoint, separate usage id so summary tokens are reported apart from the agent's.
+        condenser = LLMSummarizingCondenser(llm=llm.model_copy(update={"usage_id": "condenser"}), **ccfg)
+        print(f"[propose] condenser on: {ccfg}", flush=True)
     # Load the propose-harness skill (AgentSkills standard) so the SDK exposes it in
     # <available_skills> and auto-injects its content when triggered. `Skill.load` directly
     # on SKILL.md is used because load_skills_from_dir's dir discovery did not pick it up.
@@ -481,17 +568,43 @@ def _run_openhands(workspace: Path, instructions: str, skill_dir: Path,
             Tool(name=TaskTrackerTool.name),
         ],
         agent_context=agent_context,
+        condenser=condenser,
     )
     # Operate IN-PLACE on the candidate dir. Passing a bare string coerces OpenHands into a
     # default/isolated workspace, so the agent's edits never touch our dir (candidate == parent).
     # LocalWorkspace(working_dir=...) roots the agent's Terminal/FileEditor tools at our snapshot.
-    conversation = Conversation(agent=agent, workspace=LocalWorkspace(working_dir=str(workspace)))
-    conversation.send_message(instructions)
-    conversation.run()
-    follow = then() if then is not None else None   # free parent: materialize the choice, then step 2
+    conv_kw = {}
+    max_iter = _env_int(os.environ, "OPTIMIZER_MAX_ITERATIONS")
+    if max_iter is not None:
+        conv_kw["max_iteration_per_run"] = max_iter
+    conversation = Conversation(agent=agent, workspace=LocalWorkspace(working_dir=str(workspace)), **conv_kw)
+    nudges = _env_int(os.environ, "OPTIMIZER_NUDGES") or 0
+
+    def run(message: str, check) -> None:
+        for attempt in range(nudges + 1):
+            conversation.send_message(message)
+            err = None
+            try:
+                conversation.run()
+            except Exception as e:  # LLM timeout, context error, ...: the conversation can be resumed
+                err = e
+            todo = check() if (check is not None and attempt < nudges) else None
+            if todo is None:
+                if err is not None:
+                    raise err
+                return
+            what, where = todo
+            print(f"[propose] nudge {attempt + 1}/{nudges}: {what}"
+                  + (f" (session ended with {type(err).__name__})" if err is not None else ""), flush=True)
+            message = NUDGE.format(what=what, where=where)
+
+    if then is None:
+        run(instructions, unfinished)
+        return
+    run(instructions, None)                      # step 1: choose the parent(s)
+    follow = then()                              # free parent: materialize the choice, then step 2
     if follow:
-        conversation.send_message(follow)
-        conversation.run()
+        run(follow, unfinished)
 
 
 def _py_files(root: Path) -> list[Path]:
@@ -556,19 +669,30 @@ def main() -> int:
     mode = os.environ.get("MHO_PARENT_MODE", "best")
     free = kind == "harness" and mode == "free" and len(eligible_parents(cand_root)) > 1
     slot_parent = _novelty_parent(cand_unit, cand_root) if kind == "harness" and mode == "novelty" else None
+    unfinished = None
+    if kind == "harness":
+        def unfinished():
+            par = paths["parent"]                # the chosen parent (free / novelty) once it is in place
+            ok, reason = _validate_candidate(harness_dst, par)
+            if not ok:
+                return f"candidate {tag}'s harness is invalid ({reason})", str(harness_dst)
+            if _diff_only_vcs(par, harness_dst):
+                return f"candidate {tag}'s harness is still identical to its parent", str(harness_dst)
+            return None
     if slot_parent:
         tag_p, row = slot_parent
         _materialize_from(cand_root / tag_p / "harness", harness_dst)
         paths["parent"] = cand_root / tag_p / "harness"
         print(f"[propose] novelty slot: parent {tag_p}", flush=True)
         _run_openhands(cand_root, _build_instructions(_instructions_md(kind),
-                                                      target_note(tag, novelty=True) + note + novelty_note(tag_p, row), "novelty"),
-                       _skill_dir(kind))
+                                                      target_note(tag, novelty=True) + note + novelty_note(tag_p, row),
+                                                      "novelty"),
+                       _skill_dir(kind), unfinished=unfinished)
         parent = paths["parent"]
     elif free:
         _free_session(cand_root, [tag], {tag: paths},
                       _build_instructions(_instructions_md(kind), target_note(tag, True) + note, "free"),
-                      _skill_dir(kind))
+                      _skill_dir(kind), unfinished=unfinished)
         parent = paths["parent"]
     else:
         if kind == "harness":
@@ -576,7 +700,8 @@ def main() -> int:
             note = target_note(tag) + note
             if paths["best"]:
                 (cand_unit / "parent.json").write_text(json.dumps({"parent": paths["best"], "reason": "reference"}))
-        _run_openhands(cand_root, _build_instructions(_instructions_md(kind), note), _skill_dir(kind))
+        _run_openhands(cand_root, _build_instructions(_instructions_md(kind), note), _skill_dir(kind),
+                       unfinished=unfinished)
 
     if kind == "model":
         from mho.optimizer import model_spec
@@ -637,12 +762,20 @@ def _main_joint(cand_root: Path, base: str, tags: list[str]) -> int:
     print(f"[propose] joint session: {len(tags)} candidates {', '.join(tags)} "
           + ("(free parent choice)" if free else f"from {parent}"), flush=True)
     try:
+        def unfinished():
+            left = [t for t, u in zip(tags, units)
+                    if not _validate_candidate(u / "harness", paths[t]["parent"])[0]
+                    or _diff_only_vcs(paths[t]["parent"], u / "harness")]
+            if not left:
+                return None
+            return (f"{len(left)} of {len(tags)} candidates are still unchanged or invalid ({', '.join(left)})",
+                    ", ".join(str(cand_root / t / "harness") for t in left))
         msg = _build_instructions(_instructions_md("harness"), joint_note(base, tags, free),
                                   "free" if free else "best")
         if free:
-            _free_session(cand_root, tags, paths, msg, _skill_dir("harness"))
+            _free_session(cand_root, tags, paths, msg, _skill_dir("harness"), unfinished=unfinished)
         else:
-            _run_openhands(cand_root, msg, _skill_dir("harness"))
+            _run_openhands(cand_root, msg, _skill_dir("harness"), unfinished=unfinished)
     except Exception as e:   # a crash part way still keeps the candidates already written
         import traceback
         traceback.print_exc()
