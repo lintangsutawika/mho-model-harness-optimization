@@ -1,5 +1,9 @@
 """Credit estimators for platoon's ``environments[].credit`` hook (platoon >= 0.6, ``platoon.train.credit``).
 
+  (none)    platoon's own: A = r - mean (Dr. GRPO's advantage; what our GRPO and DPPO runs used)
+  GroupStd  A = (r - mean) / (std + eps): original GRPO (DeepSeekMath), algo.advantage "std"
+  MaxRL     A = (r - mean) / mean: algo.advantage "maxrl"
+
 MaxRL (Tajwar et al., "Maximum Likelihood Reinforcement Learning", arXiv 2602.02710, Algorithm 1):
 
     A_j = (r_j - r_hat) / r_hat        r_hat = the group's mean reward over completed roots
@@ -67,10 +71,15 @@ class MaxRL:
             options = MaxRLOptions(**options)
         self.options = options
 
+    _metric = "credit/maxrl/scale"
+
+    def _baseline_scale(self, members: Sequence[Any]) -> tuple[float, float]:
+        return maxrl_baseline_scale([m.task_reward for m in members], [m.task_reward_valid for m in members],
+                                    self.options.min_mean)
+
     async def assign(self, group: Any) -> None:
         members = group.members
-        baseline, scale = maxrl_baseline_scale([m.task_reward for m in members],
-                                               [m.task_reward_valid for m in members], self.options.min_mean)
+        baseline, scale = self._baseline_scale(members)
         for member in members:
             for sample in member.samples:
                 adv = sample.advantages
@@ -84,5 +93,53 @@ class MaxRL:
                 "credit/baseline/avg": baseline,
                 "credit/baseline/spread": 0.0,
                 "credit/root_advantage/abs_avg": sum(abs(r - baseline) for r in completed) / len(completed) * scale,
-                "credit/maxrl/scale": scale,
+                self._metric: scale,
             })
+
+
+@dataclass(frozen=True)
+class GroupStdOptions:
+    """``credit_options`` under GroupStd: ``eps`` added to the std; ``unbiased`` uses the n-1 sample std (as
+    torch.std and TRL's GRPO do)."""
+
+    eps: float = 1e-6
+    unbiased: bool = True
+
+    def __post_init__(self) -> None:
+        if float(self.eps) < 0:
+            raise ValueError(f"GroupStd eps must be >= 0, got {self.eps!r}")
+
+
+def group_std_baseline_scale(rewards: Sequence[float], valid: Sequence[bool], eps: float,
+                             unbiased: bool) -> tuple[float, float]:
+    """(mean, 1 / (std + eps)) over the completed roots; scale 1.0 when the std is 0 (every advantage is 0 then)."""
+    completed = [float(r) for r, ok in zip(rewards, valid, strict=True) if ok]
+    if not completed:
+        raise ValueError("a GroupStd baseline needs at least one completed root reward")
+    n = len(completed)
+    mean = sum(completed) / n
+    ddof = 1 if unbiased and n > 1 else 0
+    var = sum((r - mean) ** 2 for r in completed) / (n - ddof) if n - ddof > 0 else 0.0
+    std = var ** 0.5
+    return mean, (1.0 / (std + eps) if std > 0 else 1.0)
+
+
+class GroupStd(MaxRL):
+    """``credit: harnessforge.train.credit:GroupStd``: original GRPO's advantage, (r - mean) / (std + eps) over the
+    group's completed roots. Shares MaxRL's row update; only the scale differs."""
+
+    options_schema: ClassVar[Any] = GroupStdOptions
+
+    def __init__(self, setup: Any, options: GroupStdOptions | dict | None = None) -> None:
+        self.setup = setup
+        if options is None:
+            options = GroupStdOptions()
+        elif isinstance(options, dict):
+            options = GroupStdOptions(**options)
+        self.options = options
+
+    def _baseline_scale(self, members: Sequence[Any]) -> tuple[float, float]:
+        return group_std_baseline_scale([m.task_reward for m in members], [m.task_reward_valid for m in members],
+                                        self.options.eps, self.options.unbiased)
+
+    _metric = "credit/std/scale"

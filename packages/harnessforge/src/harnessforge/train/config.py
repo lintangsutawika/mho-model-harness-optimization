@@ -18,6 +18,10 @@ Sections (see configs/train/*.json and docs/train.md):
               harbor_keep_processes, provider, provider_options, service_kwargs, on_harness_exit}
     sandboxes {mode: local | remote, hosts_spec, local_slots}: remote = pods on sandbox host jobs too
               (harnessforge.sandboxhost, docs/sandboxhost.md)
+    algo     {loss: ppo|dppo, advantage: mean|std|maxrl, reward_guard: off|flag|zero, loss_config,
+              advantage_options}: one switch for the RL algorithm, expanded by apply_algo into the
+              gateway / driver / train / env keys it needs (see ALGO_LOSSES, ALGO_ADVANTAGES)
+    builds   {miles_src, platoon, chat_template}: the builds an `algo` run uses (they serve every loss)
     train    platoon's `train:` section (batch_size, max_training_steps, optimizer, loss_fn, ...)
     checkpoint  platoon's `checkpoint:` section (resumable Tinker state; heavy: model + Adam)
     export   {every}: HF checkpoints from the disk-delta stream every N steps
@@ -73,6 +77,93 @@ def _resolve(d: dict[str, Any], base_dir: Path | None) -> dict[str, Any]:
             pp = base_dir / pp
         d = merge(_resolve(json.loads(pp.read_text()), pp.parent), d)
     d.pop("_comment", None)
+    return d
+
+
+# --------------------------------------------------------------------------- algo presets
+#: loss -> (platoon train.loss_fn, default loss_fn_config, miles-tinker custom loss or None)
+ALGO_LOSSES: dict[str, tuple[str, dict[str, Any], str | None]] = {
+    "ppo": ("ppo", {"clip_low_threshold": 0.8, "clip_high_threshold": 1.28}, None),
+    "dppo": ("dppo", {"threshold": 0.1, "ratio_cap": 10.0}, "harnessforge.train.losses.dppo:dppo_loss"),
+}
+#: advantage -> platoon environments[].credit (None: platoon's own, r - group mean, i.e. Dr. GRPO's advantage)
+ALGO_ADVANTAGES: dict[str, str | None] = {
+    "mean": None,
+    "std": "harnessforge.train.credit:GroupStd",
+    "maxrl": "harnessforge.train.credit:MaxRL",
+}
+ALGO_GUARDS = ("off", "flag", "zero")
+ALGO_KEYS = {"loss", "advantage", "reward_guard", "loss_config", "advantage_options"}
+#: keys a config file must not set beside its own `algo` (algo sets them; two sources would disagree silently)
+ALGO_OWNED = {"train": ("loss_fn", "loss_fn_config"), "env": ("credit", "credit_options", "reward_guard"),
+              "gateway": ("custom_losses",)}
+
+
+def check_algo_conflicts(top: dict[str, Any]) -> None:
+    """A config file that sets `algo` must not also set the keys algo owns (ALGO_OWNED) in the same file.
+    Inherited values are fine: algo overrides them."""
+    if "algo" not in top:
+        return
+    clash = [f"{sec}.{k}" for sec, keys in ALGO_OWNED.items() for k in keys if k in (top.get(sec) or {})]
+    if clash:
+        raise ValueError(f"config sets `algo` and also {clash}: set the algorithm in one place (algo.loss_config / "
+                         f"algo.advantage_options take the options)")
+
+
+def apply_algo(d: dict[str, Any]) -> dict[str, Any]:
+    """Expand a resolved config's `algo` section into concrete keys (the section stays, for the record):
+
+      loss          ppo (default) | dppo -> train.loss_fn, train.loss_fn_config (defaults, then algo.loss_config),
+                    gateway.custom_losses (dppo registers harnessforge.train.losses.dppo with miles-tinker)
+      advantage     mean (default; platoon's r - mean = Dr. GRPO) | std (original GRPO, (r - mean)/std)
+                    | maxrl ((r - mean)/mean) -> env.credit, env.credit_options (= algo.advantage_options)
+      reward_guard  off (default) | flag | zero -> env.reward_guard
+
+    and, when the config has `builds`, gateway.miles_src, driver.platoon and train.renderer_kwargs.chat_template
+    from them (the DPPO-capable builds run every loss, so switching the loss never needs other binaries)."""
+    algo = d.get("algo")
+    if algo is None:
+        return d
+    unknown = set(algo) - ALGO_KEYS
+    if unknown:
+        raise ValueError(f"algo: unknown keys {sorted(unknown)} (takes {sorted(ALGO_KEYS)})")
+    loss, adv, guard = algo.get("loss", "ppo"), algo.get("advantage", "mean"), algo.get("reward_guard", "off")
+    if loss not in ALGO_LOSSES:
+        raise ValueError(f"algo.loss must be one of {sorted(ALGO_LOSSES)}, not {loss!r}")
+    if adv not in ALGO_ADVANTAGES:
+        raise ValueError(f"algo.advantage must be one of {sorted(ALGO_ADVANTAGES)}, not {adv!r}")
+    if guard not in ALGO_GUARDS:
+        raise ValueError(f"algo.reward_guard must be one of {list(ALGO_GUARDS)}, not {guard!r}")
+    d = dict(d)
+    train, env, gw = dict(d.get("train") or {}), dict(d.get("env") or {}), dict(d.get("gateway") or {})
+    fn, cfg, custom = ALGO_LOSSES[loss]
+    train["loss_fn"] = fn
+    train["loss_fn_config"] = {**cfg, **(algo.get("loss_config") or {})}
+    losses = {k: v for k, v in (gw.get("custom_losses") or {}).items() if k not in ALGO_LOSSES}
+    if custom:
+        losses[fn] = custom
+    if losses:
+        gw["custom_losses"] = losses
+    else:
+        gw.pop("custom_losses", None)
+    for k in ("credit", "credit_options", "reward_guard"):
+        env.pop(k, None)
+    if ALGO_ADVANTAGES[adv]:
+        env["credit"] = ALGO_ADVANTAGES[adv]
+        if algo.get("advantage_options"):
+            env["credit_options"] = dict(algo["advantage_options"])
+    elif algo.get("advantage_options"):
+        raise ValueError("algo.advantage_options: advantage 'mean' takes none")
+    if guard != "off":
+        env["reward_guard"] = guard
+    b = d.get("builds") or {}
+    if b.get("miles_src"):
+        gw["miles_src"] = b["miles_src"]
+    if b.get("platoon"):
+        d["driver"] = {**(d.get("driver") or {}), "platoon": b["platoon"]}
+    if b.get("chat_template"):
+        train["renderer_kwargs"] = {**(train.get("renderer_kwargs") or {}), "chat_template": b["chat_template"]}
+    d["train"], d["env"], d["gateway"] = train, env, gw
     return d
 
 
@@ -143,7 +234,8 @@ class TrainRun:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], *, base_dir: Path | None = None) -> "TrainRun":
-        d = _resolve(d, base_dir)
+        check_algo_conflicts(d)
+        d = apply_algo(_resolve(d, base_dir))
         for key in ("run_id", "model", "gateway", "data", "harness", "train"):
             if key not in d:
                 raise ValueError(f"train run config needs {key!r}")

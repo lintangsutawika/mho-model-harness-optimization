@@ -1,0 +1,8 @@
+{
+ "_comment": "The DPPO control via `algo` (same as naive_ext_64kcap_v2_dppo.json): PPO-free DPPO loss, Dr. GRPO advantage (r - mean).",
+ "extends": "naive_ext_64kcap_v2.json",
+ "run_id": "platoon-tmax-dppo--Qwen3.5-4B",
+ "algo": {
+  "loss": "dppo"
+ }
+}

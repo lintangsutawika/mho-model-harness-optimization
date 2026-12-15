@@ -155,3 +155,17 @@ def test_guard_scan_cli_on_platoon_events(tmp_path, capsys):
     summary = json.loads(capsys.readouterr().out)
     assert summary["trajectories"] == 2 and summary["with_hits"] == 1 and summary["with_hits_and_reward"] == 1
     assert json.loads(out.read_text())[0]["task"] == "task_1"
+
+
+def test_group_std_is_original_grpo():
+    from harnessforge.train.credit import GroupStd, group_std_baseline_scale
+    g = Group([Member(r) for r in (1, 0, 0, 0)])
+    asyncio.run(GroupStd(None, {"eps": 0.0}).assign(g))
+    # mean .25, sample std .5: success +1.5, failure -.5
+    assert [m.samples[0].advantages[0] for m in g.members] == pytest.approx([1.5, -0.5, -0.5, -0.5])
+    assert g.stats.d["credit/std/scale"] == pytest.approx(2.0)
+    assert group_std_baseline_scale([1, 0, 0, 0], [True] * 4, 0.0, unbiased=False)[1] == pytest.approx(1 / 0.4330127)
+    assert group_std_baseline_scale([1, 1], [True, True], 1e-6, True) == (1.0, 1.0)     # zero std: advantages 0
+    g = Group([Member(1.0) for _ in range(4)])
+    asyncio.run(GroupStd(None).assign(g))
+    assert all(m.samples[0].advantages[0] == 0.0 for m in g.members)
