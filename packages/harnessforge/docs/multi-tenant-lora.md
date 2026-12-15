@@ -81,15 +81,23 @@ targets were linear_qkv, linear_proj, linear_fc1 and linear_fc2. The tinker 0.16
 - [x] P0.2 SDK smoke: PASS. This covers train, save_for_sampler, sample, save_state, resume with optimizer, step
       and stop strings.
 - [x] P0.3 On-policy: PASS. KL(sampler‖trainer) was 0.00025–0.00028 and mean |Δ| 0.0064–0.0074 nats over two runs.
-- [~] P0.4 Targets are the four linear_* modules. They cover attention only in the full-attention layers (8 of 32);
-      the GatedDeltaNet layers get MLP adapters only. Trying `in_proj` (GDN) as an extra target is still to do. The
-      parameter count was not logged.
+- [x] P0.4 Targets. The four linear_* modules cover attention only in the 8 of 32 full-attention layers; the
+      GatedDeltaNet layers then get MLP adapters only.
+      - Adding `in_proj` (follow-up run `platoon-lora-phase0-gdn`, 2026-12-16) works. The engines serve
+        `in_proj_qkvz` + `in_proj_ba` adapters, the smoke test passes, on-policy KL is 0.00029, and two tenants pass.
+      - GDN `out_proj` has no LoRA mapping in miles yet.
+      - Use `configs/train/lora_phase0_gdn.json`'s target list for real runs.
 - [x] P0.5 Isolation: across 4 rounds of 2 concurrent tenants, no marker ever leaked between tenants, and the
       starting loss was identical each time (4.049 / 4.296), so adapters reset on slot reuse.
       - Final loss varied: 0.008–0.049 in 4 rounds; one round failed at 1.09, in run 2 right after the on-policy
         check freed its slot. One greedy completion was off by a token (r2).
-      - Open: verify that the optimizer state (Adam moments) is cleared on slot reuse, with an explicit
-        fresh-vs-reused first-step update test.
+      - Slot reuse is clean. The code (`miles/backends/megatron_utils/lora/slots.py`) zeros the slot's
+        exp_avg / exp_avg_sq and its Adam step on load and on unload.
+      - The probe agrees (`p0b/reuse_probe_*.log`). A polluter trained at lr 1e-2 and was unloaded; then R (the
+        reused slot), F1 and F2 (fresh slots) ran the same 12 steps. R's first steps match fresh slots (step-1 loss
+        0.85–0.88 vs 0.87–0.92; grad norm 478–482 vs 467–479).
+      - The uneven final losses are lr-1e-3 instability: every slot, fresh or reused, has loss spikes to 1–2.7
+        mid-run.
 - [x] P0.6 Trainer sharing. 64 datums × 8k tokens per step:
 
       | Tenants | Server time per tenant step | Client wall per step |
