@@ -158,8 +158,13 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
     ]
     if lora:
         L = lora_config(run)
+        # as miles-tinker's reference launcher (examples/tinker/run_qwen3_4b_gateway.py serve --mode lora):
+        # bridge mode (args.load falls back to --hf-checkpoint), no grad-accumulation fusion, triton LoRA kernels
         args += ["--multi-lora-n-adapters", str(L["slots"]), "--lora-rank", str(L["rank"]),
-                 "--lora-alpha", str(L["alpha"]), "--target-modules", ",".join(L["targets"])]
+                 "--lora-alpha", str(L["alpha"]), "--lora-dropout", "0.0",
+                 "--target-modules", ",".join(L["targets"]),
+                 "--megatron-to-hf-mode", "bridge", "--no-gradient-accumulation-fusion",
+                 "--sglang-lora-backend", str(g.get("lora_backend", "triton"))]
     if g.get("log_probs_chunk_size"):
         args += ["--log-probs-chunk-size", str(int(g["log_probs_chunk_size"]))]
     for k, v in sg.items():

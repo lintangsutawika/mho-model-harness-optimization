@@ -112,10 +112,13 @@ def test_serve_args_lora_mode():
     assert "--update-weight-transfer-mode" not in a and "--colocate" not in a
     assert "--calculate-per-token-loss" not in a and "--offload-train" not in a
     assert "--ref-load" not in a and "--ref-load" in full            # LoRA loads the base from --hf-checkpoint
+    assert val("--megatron-to-hf-mode") == "bridge" and "--no-gradient-accumulation-fusion" in a
+    assert val("--lora-dropout") == "0.0" and val("--sglang-lora-backend") == "triton"
     # everything else matches full mode
     strip = {"--tinker-train-mode", "--tensor-model-parallel-size", "--multi-lora-n-adapters", "--lora-rank",
              "--lora-alpha", "--target-modules", "--update-weight-transfer-mode", "--update-weight-disk-dir",
-             "--update-weight-local-checkpoint-dir", "--update-weight-delta-encoding", "--ref-load"}
+             "--update-weight-local-checkpoint-dir", "--update-weight-delta-encoding", "--ref-load",
+             "--lora-dropout", "--megatron-to-hf-mode", "--sglang-lora-backend"}
     def rest(xs):
         out, skip = [], False
         for x in xs:
@@ -125,7 +128,7 @@ def test_serve_args_lora_mode():
             if x in strip:
                 skip = True
                 continue
-            if x != "--sequence-parallel":
+            if x not in ("--sequence-parallel", "--no-gradient-accumulation-fusion"):
                 out.append(x)
         return out
     assert rest(a) == rest(full)
