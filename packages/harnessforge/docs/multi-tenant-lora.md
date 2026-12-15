@@ -1,6 +1,6 @@
 # Multi-tenant LoRA training: plan and TODO
 
-Status: planned 2026-11-30, updated 2026-12-15. Phase 0 is starting. Owner: MHO / harnessforge.
+Status: planned 2026-11-30. Phase 0 passed on 2026-12-16 (see the results under Phase 0); P1.1–P1.3 are done. Owner: MHO / harnessforge.
 
 ## Goal
 
@@ -71,17 +71,51 @@ LoRA targets) before writing harnessforge code beyond P1.
 - [ ] P0.6 Run `tinker_mfu_bench.py` with 1, 2 and 4 concurrent tenants. Record the step time per
       tenant (how the trainer is shared).
 
+#### Phase 0 results (2026-12-16, run `platoon-lora-phase0-1`, gateway 3213651 + checks 3213652)
+
+The setup was Qwen3.5-4B, 1 trainer node (TP1) + 1 rollout node (8 TP1 engines), 4 slots, rank 32, alpha 32. The
+targets were linear_qkv, linear_proj, linear_fc1 and linear_fc2. The tinker 0.16.1 SDK ran from platoon-dppo-venv.
+
+- [x] P0.1 Gateway up in about 8 min. It needed bridge loading from `--hf-checkpoint` (no `--ref-load`; a torch_dist
+      load fails on hidden adapters), `--no-gradient-accumulation-fusion` and `--sglang-lora-backend triton`.
+- [x] P0.2 SDK smoke: PASS. This covers train, save_for_sampler, sample, save_state, resume with optimizer, step
+      and stop strings.
+- [x] P0.3 On-policy: PASS. KL(sampler‖trainer) was 0.00025–0.00028 and mean |Δ| 0.0064–0.0074 nats over two runs.
+- [~] P0.4 Targets are the four linear_* modules. They cover attention only in the full-attention layers (8 of 32);
+      the GatedDeltaNet layers get MLP adapters only. Trying `in_proj` (GDN) as an extra target is still to do. The
+      parameter count was not logged.
+- [x] P0.5 Isolation: across 4 rounds of 2 concurrent tenants, no marker ever leaked between tenants, and the
+      starting loss was identical each time (4.049 / 4.296), so adapters reset on slot reuse.
+      - Final loss varied: 0.008–0.049 in 4 rounds; one round failed at 1.09, in run 2 right after the on-policy
+        check freed its slot. One greedy completion was off by a token (r2).
+      - Open: verify that the optimizer state (Adam moments) is cleared on slot reuse, with an explicit
+        fresh-vs-reused first-step update test.
+- [x] P0.6 Trainer sharing. 64 datums × 8k tokens per step:
+
+      | Tenants | Server time per tenant step | Client wall per step |
+      |---|---|---|
+      | 1 | 7.2 s | 8.4 s |
+      | 2 | 6.4 s | 13.7 s |
+      | 4 | 6.4 s | 27.4 s |
+
+      The trainer runs tenants' steps one after another at about 79k tok/s, 23–25% MFU. Sharing neither speeds up
+      nor slows down a tenant's step; it only queues them. For the race this means the trainer is shared
+      round-robin. At DPPO-like 5–14M tokens per step, each tenant step costs about 65–180 s of trainer time, so
+      10 tenants need several gateways (trainer nodes).
+- Harness lesson: check clients must unload their models (or the lease must be short; Phase 0 used 90 s).
+  Otherwise the next client gets "no free adapter slots".
+
 ### Phase 1: gateway LoRA mode in harnessforge
 
-- [ ] P1.1 Add `gateway.train_mode: full | lora` (default `full`) and `gateway.lora_slots` (default 8).
+- [x] P1.1 Add `gateway.train_mode: full | lora` (default `full`) and `gateway.lora_slots` (default 8).
   - `serve_args` emits `--tinker-train-mode lora --multi-lora-n-adapters N`.
   - It also emits `--lora-rank` / `--lora-alpha` if miles-tinker needs them at launch; check
     `serve_tinker.py:29,58`.
-- [ ] P1.2 Validate the mode combinations:
+- [x] P1.2 Validate the mode combinations:
   - LoRA forbids colocate.
   - LoRA keeps `--pause-generation-mode`; `retract` is only required for full.
   - In LoRA mode, `weight_sync` must be `adapter` (no disk-delta).
-- [ ] P1.3 Unit tests for `serve_args` in both modes. Keep the `full` argv byte-identical.
+- [x] P1.3 Unit tests for `serve_args` in both modes. Keep the `full` argv byte-identical.
 - [ ] P1.4 `platoon.py`: in LoRA mode, pass `lora_rank` / `lora_alpha` (alpha 32) and the LoRA learning
       rate (1e-5 default; the full-mode 1e-6 is wrong here).
 
