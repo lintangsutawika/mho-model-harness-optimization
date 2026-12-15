@@ -124,7 +124,11 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
         if int(sg.get("tokenizer-worker-num", 1)) != 1:
             raise ValueError("gateway.train_mode lora needs sglang tokenizer-worker-num 1 (one LoRA registry)")
     args = [
-        "--hf-checkpoint", m["hf_checkpoint"], "--ref-load", m["ref_load"],
+        "--hf-checkpoint", m["hf_checkpoint"],
+        # LoRA: miles hides the adapter params while it loads the base (hide_adapters), which only the
+        # bridge's HF load path supports; a torch_dist --ref-load walks sharded_state_dict and fails on the
+        # hidden adapters. So the frozen base comes from --hf-checkpoint.
+        *([] if lora else ["--ref-load", m["ref_load"]]),
         "--tinker-train-mode", mode, "--tinker-server-port", str(port),
         "--tinker-checkpoint-root", str(run.paths.tinker_root),
         "--tinker-base-model", m["name"],
