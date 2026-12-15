@@ -1,0 +1,11 @@
+{
+ "_comment": "Shared multi-tenant LoRA gateway (no driver of its own): Qwen3.5-4B, 1 trainer + 1 rollout node, 4 slots, rank 32, GDN in_proj targets, 64k context. Tenants are separate runs with gateway.attach = this run_id. Stop it with `train stop` once the tenants are done.",
+ "extends": "lora_phase0_gdn.json",
+ "run_id": "platoon-lora-gw-1",
+ "gateway": {
+  "lease_timeout_s": 3600,
+  "walltime": "12:00:00",
+  "max_tokens_per_gpu": 65536,
+  "sglang": {"context-length": 65536}
+ }
+}

@@ -68,3 +68,42 @@ def test_release_previous_models(tmp_path):
         return 200 if body["model_id"] == "model-aaa" else 404     # bbb: unknown to a fresh gateway
     assert D.release_previous_models(run, "http://g:1/", post=post, wait_s=0) == ["model-aaa"]
     assert calls[0][0] == "http://g:1/api/v1/unload_model"
+
+
+def test_attached_tenant_runs(tmp_path, monkeypatch):
+    """gateway.attach: a run trains as its own tenant on another run's (LoRA) gateway."""
+    from harnessforge.train import driver as D
+    runs = tmp_path / "runs"
+    def load(name, **over):
+        cfg = json.loads((CONFIGS / name).read_text())
+        cfg.update(extends=str(CONFIGS / cfg["extends"]), runs_root=str(runs), **over)
+        p = tmp_path / f"{over.get('run_id', name)}.json"
+        p.write_text(json.dumps(cfg))
+        return TrainRun.load(p)
+    owner = load("lora_phase0.json")
+    owner.write()
+    full = load("naive.json")
+    assert D.tinker_key(full) == "tml-local" and D.tinker_key(owner) == "tml-platoon-lora-phase0-1"
+    a = load("smoke.json", run_id="tenant-a", gateway={"attach": owner.run_id})
+    b = load("smoke.json", run_id="tenant-b", gateway={"attach": str(owner.dir)})
+    assert a.serving().run_id == owner.run_id == b.serving().run_id
+    assert D.tinker_key(a) == "tml-tenant-a" != D.tinker_key(b) == "tml-tenant-b"
+    assert D.platoon_env(a, "http://g:1")["TINKER_API_KEY"] == "tml-tenant-a"
+    # waits on the owner's gateway file, not its own
+    owner.paths.gateway_file.write_text(json.dumps({"status": "ready", "url": "http://g:1"}))
+    assert D.wait_gateway(a, timeout=1, poll=0.01)["url"] == "http://g:1"
+    # launch: only a driver job; refused before the owner has a gateway, or with a head-node driver
+    submitted = []
+    class L:
+        def submit(self, job):
+            submitted.append(job.name)
+            return f"{len(submitted)}.pbs"
+    monkeypatch.setattr(cli, "_launcher", lambda run: L())
+    pa = tmp_path / "tenant-a.json"
+    assert cli.main(["launch", "--config", str(pa)]) == 0
+    assert submitted == ["hftrain-drv-tenant-a"]
+    jobs = json.loads((a.dir / "jobs.json").read_text())
+    assert jobs["driver"] == "1.pbs" and jobs["attached_to"] == str(owner.dir)
+    owner.paths.gateway_file.unlink()
+    pb = tmp_path / "tenant-b.json"
+    assert cli.main(["launch", "--config", str(pb)]) == 2
