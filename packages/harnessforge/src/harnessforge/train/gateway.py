@@ -65,6 +65,39 @@ def rollout_nodes(run: TrainRun) -> int:
     return 0 if is_external(run) else int(run.gateway.get("rollout_nodes", 1))
 
 
+TRAIN_MODES = ("full", "lora")
+# Megatron names; miles maps them to SGLang's HF names. Qwen3.5's GatedDeltaNet fused projection is "in_proj"
+# (served as in_proj_qkvz + in_proj_ba); it is not a default target until Phase 0 checks it on Qwen3.5.
+LORA_DEFAULTS: dict[str, Any] = {"slots": 8, "rank": 32, "alpha": 32,
+                                 "targets": ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]}
+
+
+def train_mode(run: TrainRun) -> str:
+    """gateway.train_mode: "full" (default; one model, full fine-tuning) or "lora" (multi-tenant adapter slots
+    on a frozen base, miles-tinker --tinker-train-mode lora --multi-lora-n-adapters N)."""
+    mode = str(run.gateway.get("train_mode", "full"))
+    if mode not in TRAIN_MODES:
+        raise ValueError(f"gateway.train_mode must be one of {TRAIN_MODES}, not {mode!r}")
+    return mode
+
+
+def weight_sync(run: TrainRun) -> str:
+    """gateway.weight_sync; defaults to disk-delta for full fine-tuning and broadcast (the distributed adapter
+    push, the only path miles implements for LoRA) for lora."""
+    return str(run.gateway.get("weight_sync", "broadcast" if train_mode(run) == "lora" else "disk-delta"))
+
+
+def lora_config(run: TrainRun) -> dict[str, Any]:
+    """gateway.lora {slots, rank, alpha, targets} over LORA_DEFAULTS. Rank is the per-slot maximum."""
+    L = {**LORA_DEFAULTS, **(run.gateway.get("lora") or {})}
+    if int(L["slots"]) < 1 or int(L["rank"]) < 1:
+        raise ValueError(f"gateway.lora slots and rank must be >= 1, got {L}")
+    targets = L["targets"]
+    if isinstance(targets, str):
+        targets = [t.strip() for t in targets.split(",") if t.strip()]
+    return {"slots": int(L["slots"]), "rank": int(L["rank"]), "alpha": int(L["alpha"]), "targets": list(targets)}
+
+
 def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
                addrs: list[str] | None = None) -> list[str]:
     """serve_tinker.py's miles/Megatron/tinker flags (the model architecture flags come from
@@ -80,9 +113,19 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
     # auto-detects device=None and the argv round-trip check fails; name it explicitly
     sg = {"device": "cuda", "mem-fraction-static": 0.85, "context-length": 65536,
           "chunked-prefill-size": 8192, "max-running-requests": 256, **(g.get("sglang") or {})}
+    mode = train_mode(run)
+    lora = mode == "lora"
+    tp = int(g.get("tp", 1 if lora else 2))
+    sync = weight_sync(run)
+    if lora:
+        if sync != "broadcast":
+            raise ValueError("gateway.train_mode lora: miles syncs adapters over the distributed path only; "
+                             f"gateway.weight_sync must be broadcast, not {sync!r}")
+        if int(sg.get("tokenizer-worker-num", 1)) != 1:
+            raise ValueError("gateway.train_mode lora needs sglang tokenizer-worker-num 1 (one LoRA registry)")
     args = [
         "--hf-checkpoint", m["hf_checkpoint"], "--ref-load", m["ref_load"],
-        "--tinker-train-mode", "full", "--tinker-server-port", str(port),
+        "--tinker-train-mode", mode, "--tinker-server-port", str(port),
         "--tinker-checkpoint-root", str(run.paths.tinker_root),
         "--tinker-base-model", m["name"],
         "--tinker-lease-timeout-s", str(int(g.get("lease_timeout_s", 3600))),
@@ -93,8 +136,8 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
                                                        run["train"].get("context_window_length", 32768)))),
         # initial optimizer config only: platoon's AdamParams arrive with every optim_step
         "--optimizer", "adam", "--lr", str(run["train"].get("optimizer", {}).get("learning_rate", 1e-6)),
-        "--tensor-model-parallel-size", str(int(g.get("tp", 2))),
-        *(["--sequence-parallel"] if int(g.get("tp", 2)) > 1 else []),
+        "--tensor-model-parallel-size", str(tp),
+        *(["--sequence-parallel"] if tp > 1 else []),
         "--pipeline-model-parallel-size", "1", "--context-parallel-size", "1",
         "--use-dynamic-batch-size", "--max-tokens-per-gpu", str(int(g.get("max_tokens_per_gpu", 65536))),
         "--recompute-granularity", "full", "--recompute-method", "uniform", "--recompute-num-layers", "1",
@@ -109,6 +152,10 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
         "--accumulate-allreduce-grads-in-fp32", "--attention-softmax-in-fp32",
         "--attention-backend", "flash",
     ]
+    if lora:
+        L = lora_config(run)
+        args += ["--multi-lora-n-adapters", str(L["slots"]), "--lora-rank", str(L["rank"]),
+                 "--lora-alpha", str(L["alpha"]), "--target-modules", ",".join(L["targets"])]
     if g.get("log_probs_chunk_size"):
         args += ["--log-probs-chunk-size", str(int(g["log_probs_chunk_size"]))]
     for k, v in sg.items():
@@ -116,14 +163,13 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
     if external:
         args += ["--rollout-external", "--rollout-external-engine-addrs",
                  *(engine_addrs(run) if addrs is None else addrs)]
-    mode = g.get("weight_sync", "disk-delta")
-    if mode == "disk-delta":
+    if sync == "disk-delta":
         args += ["--update-weight-transfer-mode", "disk-delta",
                  "--update-weight-disk-dir", str(run.paths.delta_dir),
                  "--update-weight-local-checkpoint-dir", local_ckpt,
                  "--update-weight-delta-encoding", g.get("delta_encoding", "xor")]
-    elif mode != "broadcast":
-        raise ValueError(f"gateway.weight_sync must be disk-delta or broadcast, not {mode!r}")
+    elif sync != "broadcast":
+        raise ValueError(f"gateway.weight_sync must be disk-delta or broadcast, not {sync!r}")
     # custom Tinker losses (miles-tinker --tinker-custom-loss): {"dppo": "harnessforge.train.losses.dppo:dppo_loss"};
     # the modules import from hf_src, which is on the trainer's PYTHONPATH (container_argv)
     for name, path in sorted((g.get("custom_losses") or {}).items()):
@@ -308,7 +354,7 @@ def run_gateway_job(run_dir: str | Path, *, health_timeout: float = 3600) -> int
         fd = os.open(tok, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.write(fd, os.urandom(32).hex().encode())
         os.close(fd)
-    if run.gateway.get("weight_sync", "disk-delta") == "disk-delta":
+    if weight_sync(run) == "disk-delta":
         # miles wipes the delta dir at warmup (a new stream from the base); keep a previous
         # launch's stream (e.g. before a resume) aside instead of losing it
         if P.delta_dir.is_dir() and any(P.delta_dir.iterdir()):

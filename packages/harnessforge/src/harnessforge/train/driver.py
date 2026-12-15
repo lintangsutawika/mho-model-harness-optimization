@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from harnessforge.train.config import TrainRun
-from harnessforge.train.gateway import _write_json, container_argv
+from harnessforge.train.gateway import _write_json, container_argv, weight_sync
 from harnessforge.train.guard import (STACKS_DIR, WATCHDOG_RC, StallGuard, collect_stacks, dump_stacks, log_tail,
                                       note_wandb, record_restart, restarts, stop_platoon, wandb_run_id)
 
@@ -396,7 +396,7 @@ def run_driver_job(run_dir: str | Path) -> int:
         if final.exists():                                  # a previous driver's end marker
             final.rename(final.with_name(f"FINAL.{int(time.time())}"))
         if int(run.get("export", {}).get("every", 0)) > 0 and \
-                run.gateway.get("weight_sync", "disk-delta") == "disk-delta":
+                weight_sync(run) == "disk-delta":
             with open(P.logs / "export.log", "ab") as out:
                 exporter = subprocess.Popen(exporter_argv(run, follow=True), stdout=out,
                                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
