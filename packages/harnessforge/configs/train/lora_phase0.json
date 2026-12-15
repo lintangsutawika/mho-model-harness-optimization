@@ -5,17 +5,35 @@
  "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-mtl/src",
  "gateway": {
   "train_mode": "lora",
-  "lora": {"slots": 4, "rank": 32, "alpha": 32},
+  "lora": {
+   "slots": 4,
+   "rank": 32,
+   "alpha": 32
+  },
   "weight_sync": "broadcast",
   "tp": 1,
   "miles_src": "/home/aci18914wh/hf-dev/train/miles-tinker-dppo",
   "rollout_nodes": 1,
   "walltime": "4:00:00",
   "max_tokens_per_gpu": 32768,
-  "sglang": {"context-length": 32768}
+  "sglang": {
+   "context-length": 32768
+  },
+  "lease_timeout_s": 90
  },
- "driver": {"where": "gateway", "hold": true},
- "export": {"every": 0},
- "checkpoint": {"every": 0},
- "stats": {"wandb": {"mode": "disabled"}}
+ "driver": {
+  "where": "gateway",
+  "hold": true
+ },
+ "export": {
+  "every": 0
+ },
+ "checkpoint": {
+  "every": 0
+ },
+ "stats": {
+  "wandb": {
+   "mode": "disabled"
+  }
+ }
 }
