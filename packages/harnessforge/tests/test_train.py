@@ -281,3 +281,19 @@ def test_dppo_run_config_is_v2_but_the_loss():
         return d
 
     assert strip(dppo) == strip(v2)
+
+
+def test_environment_entry_credit_and_guard(run, tmp_path):
+    e = environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+    assert "credit" not in e and "reward_processor" not in e                    # default: unchanged
+    run.raw.setdefault("env", {}).update({"credit": "maxrl", "credit_options": {"min_mean": 0.0},
+                                          "reward_guard": "zero"})
+    e = environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+    assert e["credit"] == "harnessforge.train.credit:MaxRL" and e["credit_options"] == {"min_mean": 0.0}
+    assert e["reward_processor"] == "harnessforge.train.reward_guard:zero"
+    run.raw["env"].update({"credit": "keyed", "reward_guard": "flag"})
+    e = environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+    assert e["credit"] == "keyed" and e["reward_processor"].endswith(":flag")
+    run.raw["env"]["reward_guard"] = "strict"
+    with pytest.raises(ValueError):
+        environment_entry(run, ["task_000"], tmp_path / "spec.toml")
