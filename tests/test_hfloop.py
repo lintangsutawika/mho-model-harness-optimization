@@ -320,3 +320,271 @@ def test_no_overlap_by_default(tmp_path):
     loop.gate = lambda rr, v: (r.events.append(("gate", rr)), _race(rr))[1]
     loop.drive()
     assert r.events.index(("gate", 1)) < r.events.index(("propose", "candidate_2_1", START))
+
+
+# ----------------------------------------------------------------------------------------------- free parent choice
+def test_parent_selection_config():
+    from mho.hfloop import parent_eligible
+    c = cfg(Path("/x"), parent_selection="free")
+    assert c.evidence_scope == "gated" and cfg(Path("/x")).evidence_scope == "reference"
+    with pytest.raises(ValueError):
+        cfg(Path("/x"), parent_selection="tournament")
+    worse = {"candidate": "c", "status": "rejected", "gate": {"t": -2.0}}
+    flat = {"candidate": "c", "status": "rejected", "gate": {"t": -1.0}}
+    assert parent_eligible(worse, "all") and not parent_eligible(worse, "not_worse")
+    assert parent_eligible(flat, "not_worse")
+    assert parent_eligible({**worse, "status": "accepted"}, "not_worse")
+
+
+class FreeRecorder(Recorder):
+    """A proposer that picks the parent named in `choices[tag]` (else the reference) and writes parent.json."""
+
+    def __init__(self, loop, choices):
+        super().__init__(loop)
+        self.choices = choices
+
+    def popen(self, cmd, env, **kw):
+        import shutil
+        loop, tag = self.loop, env["MHO_TAG"]
+        assert env["MHO_PARENT_MODE"] == "free"
+        menu = json.loads((loop.cands / "parents.json").read_text())
+        best = json.loads((loop.cands / "frontier.json").read_text())["_best"]["candidate"]
+        par = self.choices.get(tag, best)
+        assert par in [r["candidate"] for r in menu["candidates"] if r["eligible"]]
+        self.events.append(("propose", tag, par))
+        h = loop.harness(tag)
+        if h.exists():
+            shutil.rmtree(h)
+        shutil.copytree(loop.harness(par), h)
+        (h / "src" / f"{tag}.py").write_text("# change\n")
+        (loop.cands / tag / "parent.json").write_text(json.dumps({"parent": par, "reason": "test"}))
+        rec_ = self
+
+        class P:
+            def wait(self, timeout=None):
+                rec_.events.append(("propose_done", tag))
+                return 0
+        return P()
+
+
+def _free_loop(tmp_path, rounds, winners, choices, **kw):
+    _start(tmp_path)
+    loop = Loop(cfg(tmp_path, overlap=True, rounds=rounds, proposals=2, propose_cmd=["x"],
+                    parent_selection="free", **kw), "http://ep")
+    rec_ = FreeRecorder(loop, choices)
+    loop.runner, loop.popen = rec_.run, rec_.popen
+
+    def gate(r, valid):
+        rec_.events.append(("gate", r))
+        w = winners.get(r)
+        d = loop.evals_dir(f"gate-r{r}")
+        d.mkdir(parents=True, exist_ok=True)
+        if w:
+            write_jsonl(d / "records.jsonl", [rec(w, t, i) for t in TASKS[:4] for i in range(4)])
+        race = _race(r, w)
+        race["decisions"]["states"][f"candidate_{r}_2"]["acc"].update(t=-3.0, d=-0.03, n=4)
+        rdir = loop.run / "rounds" / str(r)
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "race.json").write_text(json.dumps(race))
+        return race
+    loop.gate = gate
+    return loop, rec_
+
+
+def test_free_parent_builds_on_a_rejected_candidate_and_races_the_reference(tmp_path):
+    # overlap: round 3's proposers start during round 2's gate, so round 2's candidates are not on their menu yet
+    loop, r = _free_loop(tmp_path, rounds=3, winners={2: "candidate_2_1"},
+                         choices={"candidate_3_1": "candidate_1_2", "candidate_3_2": "candidate_1_1"})
+    loop.drive()
+    ev = r.events
+    # every gated candidate got its train-sample evidence (traces for the parent menu)
+    for t in ("candidate_1_1", "candidate_1_2", "candidate_2_1", "candidate_2_2"):
+        assert any(e == ("evals", f"evidence-r{t[10]}-{t}") for e in ev), t
+    # an accept does not supersede the speculative next-round proposals in free mode
+    assert not (loop.cands / "_superseded").exists()
+    rs3 = loop.state["rounds"]["3"]
+    assert rs3["parents"] == {"candidate_3_1": "candidate_1_2", "candidate_3_2": "candidate_1_1"}
+    assert rs3["proposals"] == ["candidate_3_1", "candidate_3_2"]                 # valid vs THEIR parents
+    assert rs3["reference_before"] == "candidate_2_1"                            # raced against the reference
+    assert json.loads((loop.cands / "candidate_3_1" / "status.json").read_text())["parent"] == "candidate_1_2"
+    summ = {s["round"]: s for s in json.loads((loop.cands / "summary.json").read_text())}
+    assert summ[3]["candidates"]["candidate_3_1"]["parent"] == "candidate_1_2"
+    menu = {row["candidate"]: row for row in json.loads((loop.cands / "parents.json").read_text())["candidates"]}
+    assert set(menu) == {START} | {f"candidate_{i}_{k}" for i in (1, 2, 3) for k in (1, 2)}
+    c12 = menu["candidate_1_2"]
+    assert c12["status"] == "rejected" and c12["raced_against"] == START and c12["gate"]["t"] == -3.0
+    assert c12["val_est"] == pytest.approx(100.0 - 3.0) and c12["evidence"]["traces"] is None   # fake evals: no export
+    assert c12["evidence"]["trials"] > 0 and c12["eligible"]                      # pool "all"
+    assert menu["candidate_2_1"]["status"] == "accepted" and menu["candidate_2_1"]["val"] == 100.0
+    assert menu["candidate_3_1"]["parent"] == "candidate_1_2" and menu["candidate_3_1"]["raced_against"] == "candidate_2_1"
+
+
+def test_free_parent_not_worse_pool_hides_significantly_worse(tmp_path):
+    loop, r = _free_loop(tmp_path, rounds=2, winners={}, choices={}, parent_pool="not_worse")
+    loop.drive()
+    menu = {row["candidate"]: row for row in json.loads((loop.cands / "parents.json").read_text())["candidates"]}
+    assert not menu["candidate_1_2"]["eligible"] and menu["candidate_1_1"]["eligible"]
+
+
+def test_free_parent_falls_back_to_the_reference_without_a_choice(tmp_path):
+    loop, _ = _free_loop(tmp_path, rounds=1, winners={}, choices={})
+    loop.drive()
+    assert loop.state["rounds"]["1"]["parents"] == {"candidate_1_1": START, "candidate_1_2": START}
+
+
+def _agent(tmp_path):
+    import importlib
+    import types
+    sys.modules.setdefault("harness", types.ModuleType("harness"))
+    sys.modules["harness"].scaffold = types.SimpleNamespace(DEFAULT_BASE=tmp_path, _IGNORE=None)
+    return importlib.import_module("mho.optimizer.agent")
+
+
+def _cand(root, tag, body="x = 1\n"):
+    h = root / tag / "harness"
+    (h / "src").mkdir(parents=True)
+    (h / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (h / "src" / "a.py").write_text(body)
+    return h
+
+
+def test_agent_free_session_two_steps(tmp_path, monkeypatch):
+    agent = _agent(tmp_path)
+    root = tmp_path / "candidates"
+    for t, b in ((START, "x = 0\n"), ("candidate_1_1", "x = 11\n"), ("candidate_1_2", "x = 12\n")):
+        _cand(root, t, b)
+    (root / "parents.json").write_text(json.dumps({"candidates": [
+        {"candidate": START, "eligible": True}, {"candidate": "candidate_1_1", "eligible": True},
+        {"candidate": "candidate_1_2", "eligible": False}]}))
+    monkeypatch.setenv("MHO_PARENT_MODE", "free")
+    tags = ["candidate_2_1", "candidate_2_2", "candidate_2_3"]
+    paths = {t: {"parent": root / START / "harness", "best": START} for t in tags}
+    seen = {}
+
+    def fake_run(ws, msg, skill, then=None, **kw):
+        seen["step1"] = msg
+        assert not (root / "candidate_2_1" / "harness").exists()        # nothing materialized before the choice
+        (root / "candidate_2_1" / "parent.json").write_text(json.dumps({"parent": "candidate_1_1", "reason": "r"}))
+        (root / "candidate_2_2" / "parent.json").write_text(json.dumps({"parent": "candidate_1_2"}))   # not eligible
+        _cand(root, "candidate_2_3", "x = 'step1'\n")                    # edited too early: moved aside
+        seen["step2"] = then()
+
+    monkeypatch.setattr(agent, "_run_openhands", fake_run)
+    assert agent._free_session(root, tags, paths, "INSTR", tmp_path)
+    assert "Step 1 of 2: choose your parent" in seen["step1"] and "`candidate_0`" in seen["step1"]
+    assert (root / "candidate_2_1" / "harness" / "src" / "a.py").read_text() == "x = 11\n"
+    assert paths["candidate_2_1"]["parent"] == root / "candidate_1_1" / "harness"
+    fb = json.loads((root / "candidate_2_2" / "parent.json").read_text())
+    assert fb["parent"] == START and fb["requested"] == "candidate_1_2" and "fallback" in fb
+    assert (root / "candidate_2_3" / "harness.step1" / "src" / "a.py").read_text() == "x = 'step1'\n"
+    assert (root / "candidate_2_3" / "harness" / "src" / "a.py").read_text() == "x = 0\n"
+    assert "copy of `candidate_1_1`" in seen["step2"] and "fallback" in seen["step2"]
+
+
+def test_agent_free_session_single_parent_is_plain(tmp_path, monkeypatch):
+    agent = _agent(tmp_path)
+    root = tmp_path / "candidates"
+    _cand(root, START)
+    (root / "parents.json").write_text(json.dumps({"candidates": [{"candidate": START, "eligible": True}]}))
+    monkeypatch.setenv("MHO_PARENT_MODE", "free")
+    assert not agent._free_session(root, ["candidate_1_1"], {"candidate_1_1": {"best": START}}, "I", tmp_path)
+
+
+def test_instructions_render_per_parent_mode(tmp_path):
+    agent = _agent(tmp_path)
+    md = Path(agent.__file__).parent / "propose-harness" / "instructions.md"
+    raw = md.read_text()
+    original = subprocess.run(["git", "show", "origin/platoon-port:src/mho/optimizer/propose-harness/instructions.md"],
+                              cwd=ROOT, capture_output=True, text=True)
+    best, free = agent.render_instructions(raw, "best"), agent.render_instructions(raw, "free")
+    if original.returncode == 0:
+        assert best == original.stdout                      # best mode: exactly the text the loops used before
+    assert "<!--" not in best and "<!--" not in free
+    assert "You build ON the frontier-best harness" in best and "parents.json" not in best
+    assert "frontier-best harness" not in free and "## The parent menu" in free and "NOVELTY slot" not in free
+    nov = agent.render_instructions(raw, "novelty")
+    assert "NOVELTY slot" in nov and "## The parent menu" in nov and "You choose which harness" not in nov
+    assert "frontier-best harness" not in nov and "<!--" not in nov
+    assert "Build on ACCEPTED winners" not in free and "(your parent)" not in free
+    assert agent._build_instructions(md, "", "free") == free
+    with pytest.raises(ValueError):
+        agent.render_instructions(raw, "tournament")
+    model_md = Path(agent.__file__).parent / "propose-model" / "instructions.md"
+    assert agent.render_instructions(model_md.read_text(), "free") == model_md.read_text()   # no blocks: unchanged
+
+
+def test_invalid_proposals_record_why(tmp_path):
+    import shutil
+    _start(tmp_path)
+    loop = Loop(cfg(tmp_path, proposals=4, propose_cmd=["true"], propose_timeout_s=60), "http://ep",
+                runner=FakeEvals())
+    loop.ensure_reference()
+    outcome = {"candidate_1_1": 0, "candidate_1_2": "timeout", "candidate_1_3": 0, "candidate_1_4": 1}
+
+    class P:
+        def __init__(self, cmd, env, **kw):
+            self.tag = tag = env["MHO_TAG"]
+            h = loop.harness(tag)
+            shutil.copytree(loop.harness(START), h)
+            if tag != "candidate_1_3":
+                (h / "src" / "fix.py").write_text("# a change\n")       # 1_2 / 1_4 change code but do not finish
+            (h / "CANDIDATE.md").write_text("idea\n")                   # 1_3: rationale only
+            if tag == "candidate_1_4":
+                (loop.cands / tag / "propose.json").write_text(json.dumps({"ok": False, "reason": "x.py does not parse"}))
+
+        def wait(self, timeout=None):
+            if outcome[self.tag] == "timeout":
+                raise subprocess.TimeoutExpired("x", timeout)
+            return outcome[self.tag]
+
+        def kill(self):
+            pass
+
+    loop.popen = P
+    valid, invalid = loop.propose(1)
+    assert valid == ["candidate_1_1"]
+    why = loop.state["rounds"]["1"]["invalid_reasons"]
+    assert why["candidate_1_2"].startswith("proposer timed out after 60s")
+    assert why["candidate_1_3"] == f"no code change from its parent {START}"
+    assert why["candidate_1_4"] == "proposer exited 1: x.py does not parse"
+    st = json.loads((loop.cands / "candidate_1_2" / "status.json").read_text())
+    assert st["status"] == "invalid" and st["reason"] == why["candidate_1_2"]
+    loop.state["rounds"]["1"]["invalid"] = invalid
+    loop.write_summary(1, None, None)
+    row = json.loads((loop.cands / "summary.json").read_text())[0]["candidates"]["candidate_1_3"]
+    assert row == {"verdict": "invalid", "reason": why["candidate_1_3"], "parent": START}
+
+
+def test_passed_pool_keeps_passers_that_lost_the_reference_slot(tmp_path):
+    from mho.hfloop import parent_eligible
+    assert parent_eligible({"candidate": "c", "status": "passed", "gate": {"t": 3.0}}, "passed")
+    assert not parent_eligible({"candidate": "c", "status": "rejected", "gate": {"t": 1.9}}, "passed")
+    assert parent_eligible({"candidate": START, "status": "accepted"}, "passed")
+    _start(tmp_path)
+    loop = Loop(cfg(tmp_path), "http://ep", runner=FakeEvals())
+    loop.ensure_reference()
+    d = loop.evals_dir("gate-r1")
+    d.mkdir(parents=True)
+    write_jsonl(d / "records.jsonl", [rec(c, t, i) for c in ("c1", "c2") for t in TASKS for i in range(4)])
+    for c in ("c1", "c2", "c3"):
+        (loop.cands / c).mkdir(parents=True)
+    race = {"looks": [{}], "decisions": {"winner": "c1", "states": {
+        "c1": {"verdict": "pass", "look": 1, "acc": {"d": 0.06, "se": 0.01, "t": 6.0}, "efficacy": 2.5, "fraction": 1.0},
+        "c2": {"verdict": "pass", "look": 1, "acc": {"d": 0.04, "se": 0.01, "t": 4.0}},
+        "c3": {"verdict": "fail", "look": 1, "acc": {"d": 0.0, "se": 0.01, "t": 0.0}}}}}
+    loop.accept(1, race)
+    assert [json.loads((loop.cands / c / "status.json").read_text())["status"] for c in ("c1", "c2", "c3")] == [
+        "accepted", "passed", "rejected"]
+
+
+def test_free_loop_with_probe_writes_novelty(tmp_path):
+    loop, r = _free_loop(tmp_path, rounds=2, winners={}, choices={}, probe_tasks=10, evidence_trials=2)
+    loop.drive()
+    probe = loop.probe_set()
+    ev = [e[1] for e in r.events if e[0] == "evals" and e[1].startswith("evidence-")]
+    assert ev and all(json.loads((loop.run / "evals" / f"{rid}.request.json").read_text())["tasks"] == probe
+                      for rid in ev)                                      # every evidence run = the same probe
+    menu = json.loads((loop.cands / "parents.json").read_text())["candidates"]
+    assert all("novelty" in row and "pareto_rank" in row for row in menu)
+    nov = json.loads((loop.cands / "novelty.json").read_text())
+    assert nov["probe_tasks"] == 10 and set(nov["candidates"]) == {row["candidate"] for row in menu}
