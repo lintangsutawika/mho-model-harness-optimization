@@ -65,6 +65,20 @@ def test_shipped_configs_resolve():
     assert len(OLD_RUN_MAPPING) > 20 and all(len(r) == 4 for r in OLD_RUN_MAPPING)
 
 
+def test_one_node_gateway():
+    from harnessforge.train.gateway import gateway_job
+    run = TrainRun.load(CONFIGS / "lora_gw_maxrl.json")
+    a = serve_args(run, port=1, local_ckpt="/x")
+    assert a[a.index("--actor-num-gpus-per-node") + 1] == "4" and a[a.index("--rollout-num-gpus") + 1] == "4"
+    assert gateway_job(run).nodes == 1
+    two = TrainRun.from_dict({**run.raw, "gateway": {**run.gateway, "trainer_gpus": 8, "rollout_nodes": 1}})
+    b = serve_args(two, port=1, local_ckpt="/x")
+    assert b[b.index("--actor-num-gpus-per-node") + 1] == "8" and b[b.index("--rollout-num-gpus") + 1] == "8"
+    for bad in ({"trainer_gpus": 8, "rollout_nodes": 0}, {"trainer_gpus": 3}):
+        with pytest.raises(ValueError):
+            serve_args(TrainRun.from_dict({**run.raw, "gateway": {**run.gateway, **bad}}), port=1, local_ckpt="/x")
+
+
 def test_merge():
     assert merge({"a": {"b": 1, "c": 2}, "l": [1]}, {"a": {"c": 3}, "l": [2]}) == {"a": {"b": 1, "c": 3}, "l": [2]}
 
