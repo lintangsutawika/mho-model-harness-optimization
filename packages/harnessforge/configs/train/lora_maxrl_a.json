@@ -1,9 +1,9 @@
 {
  "_comment": "MaxRL smoke race tenant A: toy-r1 candidate_0 harness, dppo.",
  "extends": "lora_tenant_base.json",
- "run_id": "platoon-lora-mx1-a-dppo--Qwen3.5-4B",
+ "run_id": "platoon-lora-mx2-a-dppo--Qwen3.5-4B",
  "gateway": {
-  "attach": "platoon-lora-gw-3"
+  "attach": "platoon-lora-gw-4"
  },
  "harness": {
   "id": "base",
@@ -14,7 +14,7 @@
  },
  "stats": {
   "wandb": {
-   "group": "lora-maxrl-smoke-1",
+   "group": "lora-maxrl-smoke-2",
    "tags": [
     "multi-tenant",
     "lora-r32",

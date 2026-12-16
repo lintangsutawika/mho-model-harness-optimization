@@ -111,7 +111,8 @@ def check_algo_conflicts(top: dict[str, Any]) -> None:
 
 
 def apply_algo(d: dict[str, Any]) -> dict[str, Any]:
-    """Expand a resolved config's `algo` section into concrete keys (the section stays, for the record):
+    """Expand a resolved config's `algo` section into concrete keys. The section moves to `algo_applied` (for the
+    record), so a written run.json reloads as a plain resolved config and is not expanded or conflict-checked again:
 
       loss          ppo (default) | dppo -> train.loss_fn, train.loss_fn_config (defaults, then algo.loss_config),
                     gateway.custom_losses (dppo registers harnessforge.train.losses.dppo with miles-tinker)
@@ -164,6 +165,7 @@ def apply_algo(d: dict[str, Any]) -> dict[str, Any]:
     if b.get("chat_template"):
         train["renderer_kwargs"] = {**(train.get("renderer_kwargs") or {}), "chat_template": b["chat_template"]}
     d["train"], d["env"], d["gateway"] = train, env, gw
+    d["algo_applied"] = d.pop("algo")
     return d
 
 

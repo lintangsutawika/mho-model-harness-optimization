@@ -301,7 +301,7 @@ def test_environment_entry_credit_and_guard(run, tmp_path):
 
 # --------------------------------------------------------------------------------------------- algo presets
 def _strip(raw):
-    return {k: v for k, v in raw.items() if k not in ("run_id", "algo", "builds")}
+    return {k: v for k, v in raw.items() if k not in ("run_id", "algo", "algo_applied", "builds")}
 
 
 def test_algo_dppo_reproduces_the_dppo_config():
@@ -329,6 +329,16 @@ def test_algo_variants():
     diff = {k for k in _strip(dr.raw) if _strip(dr.raw)[k] != v2.get(k)}
     assert diff <= {"gateway", "driver", "train"}
     assert dr.gateway["miles_src"].endswith("miles-tinker-dppo") and dr.driver["platoon"].endswith("platoon-dppo-venv/bin/platoon")
+
+
+def test_algo_run_json_round_trips(tmp_path):
+    # every job reloads <run>/run.json: the expanded config must load again unchanged (it once raised a conflict)
+    for name in ("tmax_dppo.json", "tmax_dppo_maxrl.json", "tmax_grpo_std.json", "tmax_drgrpo.json"):
+        run = TrainRun.load(CONFIGS / name)
+        assert "algo" not in run.raw and run.raw["algo_applied"]
+        f = tmp_path / name
+        f.write_text(json.dumps(run.raw))
+        assert TrainRun.load(f).raw == run.raw
 
 
 def test_algo_validation(tmp_path):
