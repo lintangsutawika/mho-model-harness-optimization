@@ -161,10 +161,46 @@ def trajectories_from_events(paths: Iterable[Path]) -> Iterator[tuple[str, dict]
             yield f"{path.name}:{tid}", traj
 
 
-def _scan_file(path: Path) -> tuple[int, list[dict]]:
+_ARGS = re.compile(r'"arguments":\s*"((?:[^"\\]|\\.)*)"')
+_TID = re.compile(r'"(?:trajectory_id|id)":\s*"([^"]+)"')
+_REWARD = re.compile(r'"reward":\s*(-?[0-9.]+(?:[eE][-+]?\d+)?)')
+_TASK = re.compile(r'"task":\s*\{[^{}]*?"id":\s*"([^"]+)"')
+
+
+def fast_trajectories(path: Path) -> Iterator[tuple[str, dict]]:
+    """trajectories_from_events for big event files: pulls only tool-call arguments, ids, rewards and task ids
+    out of each line with regexes instead of parsing the (multi-MB) observation text. Tool-call harnesses only
+    (no fenced-bash fallback)."""
+    trajs: dict[str, dict] = {}
+    with _open(path) as f:
+        for line in f:
+            m = _TID.search(line)
+            if not m:
+                continue
+            cur = trajs.setdefault(m.group(1), {"steps": [], "reward": None, "task": None})
+            if '"trajectory_task_set"' in line[:200]:
+                t = _TASK.search(line)
+                if t:
+                    cur["task"] = t.group(1)
+                continue
+            for a in _ARGS.findall(line):
+                try:
+                    args = json.loads(f'"{a}"')
+                except ValueError:
+                    continue
+                cur["steps"].append({"misc": {"message": {"tool_calls": [{"function": {"arguments": args}}]}}})
+            if '"tool_calls"' not in line:
+                r = _REWARD.search(line)
+                if r:
+                    cur["reward"] = float(r.group(1))
+    for tid, traj in trajs.items():
+        yield f"{path.name}:{tid}", traj
+
+
+def _scan_file(path: Path, fast: bool = False) -> tuple[int, list[dict]]:
     """(trajectories, hit records) of one events file (a worker of the parallel scan)."""
     n, out = 0, []
-    for key, traj in trajectories_from_events([path]):
+    for key, traj in (fast_trajectories(path) if fast else trajectories_from_events([path])):
         n += 1
         hits = scan(traj)
         if hits:
@@ -180,24 +216,37 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("paths", nargs="+", type=Path)
     s.add_argument("--json", type=Path, help="write every hit here")
     s.add_argument("--workers", type=int, default=1, help="files scanned in parallel (processes)")
+    s.add_argument("--every", type=int, default=1, help="scan every Nth events file (a sample)")
+    s.add_argument("--fast", action="store_true", help="regex extraction of tool-call arguments (big files)")
+    s.add_argument("--hits-jsonl", type=Path, help="append each hit here as it is found")
     a = ap.parse_args(argv)
     files = [p for root in a.paths for p in ([root] if root.is_file() else
-                                             sorted(root.rglob("events*.jsonl*")))]
+                                             sorted(root.rglob("events*.jsonl*")))][::max(1, a.every)]
     n = 0
     hits_out: list[dict] = []
+    sink = open(a.hits_jsonl, "a") if a.hits_jsonl else None
+    from functools import partial
+    scan_one = partial(_scan_file, fast=a.fast)
     if a.workers > 1:
         from concurrent.futures import ProcessPoolExecutor
-        with ProcessPoolExecutor(a.workers) as ex:
-            for i, (k, hs) in enumerate(ex.map(_scan_file, files, chunksize=16)):
-                n += k
-                hits_out += hs
-                if (i + 1) % 5000 == 0:
-                    print(f"scanned {i + 1}/{len(files)} files", file=sys.stderr, flush=True)
+        ex = ProcessPoolExecutor(a.workers)
+        results = ex.map(scan_one, files, chunksize=16)
     else:
-        for f in files:
-            k, hs = _scan_file(f)
-            n += k
-            hits_out += hs
+        ex, results = None, map(scan_one, files)
+    for i, (k, hs) in enumerate(results):
+        n += k
+        hits_out += hs
+        if sink is not None:
+            for h in hs:
+                sink.write(json.dumps(h) + "\n")
+            sink.flush()
+        if (i + 1) % 2000 == 0:
+            print(f"scanned {i + 1}/{len(files)} files, {n} trajectories, {len(hits_out)} hits",
+                  file=sys.stderr, flush=True)
+    if ex is not None:
+        ex.shutdown()
+    if sink is not None:
+        sink.close()
     rewarded = sum(h["reward"] > 0 for h in hits_out)
     by_rule: dict[str, int] = {}
     for h in hits_out:

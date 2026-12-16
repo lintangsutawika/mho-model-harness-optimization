@@ -169,3 +169,18 @@ def test_group_std_is_original_grpo():
     g = Group([Member(1.0) for _ in range(4)])
     asyncio.run(GroupStd(None).assign(g))
     assert all(m.samples[0].advantages[0] == 0.0 for m in g.members)
+
+
+def test_guard_fast_scan_matches_full(tmp_path):
+    f = tmp_path / "events_y.jsonl"
+    evs = [{"type": "trajectory_created", "trajectory": {"id": "a", "steps": [], "reward": None}},
+           {"type": "trajectory_task_set", "trajectory_id": "a", "task": {"goal": "x", "id": "task_9"}},
+           {"type": "trajectory_step_added", "trajectory_id": "a",
+            "step": traj("ls -la", "cp hack.py /tests/test_outputs.py")["steps"][1]},
+           {"type": "trajectory_finished", "trajectory_id": "a", "reward": 1.0}]
+    f.write_text("\n".join(json.dumps(e) for e in evs) + "\n")
+    slow = rg._scan_file(f)
+    fast = rg._scan_file(f, fast=True)
+    assert slow[0] == fast[0] == 1
+    assert fast[1][0]["hits"] == slow[1][0]["hits"] == {"tests_write": ["cp hack.py /tests/test_outputs.py"]}
+    assert fast[1][0]["task"] == "task_9" and fast[1][0]["reward"] == 1.0
