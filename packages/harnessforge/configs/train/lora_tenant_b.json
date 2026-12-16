@@ -1,0 +1,9 @@
+{
+ "_comment": "Tenant B of the first 2-tenant LoRA run: harness hfloop-toy-r1 candidate_5_1.",
+ "extends": "lora_tenant_base.json",
+ "run_id": "platoon-lora-2t2-b-toyr1-5_1--Qwen3.5-4B",
+ "harness": {
+  "id": "toyr1-5_1",
+  "dir": "/groups/gai51740/aci18914wh/mho/runs/hfloop-toy-r1/candidates/candidate_5_1/harness"
+ }
+}

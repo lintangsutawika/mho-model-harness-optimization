@@ -181,6 +181,20 @@ class TrainRun:
     def driver(self) -> dict[str, Any]:
         return self.raw.get("driver", {})
 
+    @property
+    def attach(self) -> str | None:
+        """gateway.attach: the run_id (under runs_root) or run dir of another run whose gateway this run trains on,
+        as its own tenant (multi-tenant LoRA): no gateway job of its own, only a driver."""
+        a = self.gateway.get("attach")
+        return str(a) if a else None
+
+    def serving(self) -> "TrainRun":
+        """The run that owns the gateway this run trains on: the attached run (its run.json), else this run."""
+        if not self.attach:
+            return self
+        d = Path(self.attach) if "/" in self.attach else Path(self.raw["runs_root"]) / self.attach
+        return TrainRun.load(d / "run.json")
+
     def write(self) -> Path:
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.paths.config.with_suffix(".tmp")

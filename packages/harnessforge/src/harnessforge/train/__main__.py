@@ -84,6 +84,21 @@ def cmd_launch(a) -> int:
     run.write()
     run.paths.logs.mkdir(parents=True, exist_ok=True)
     L = _launcher(run)
+    if run.attach:
+        # a tenant on another run's gateway: only the driver job (its own run dir, logs, STOP, W&B run)
+        if run.driver.get("where", "hc") != "hc" or a.no_driver:
+            print("error: an attached run (gateway.attach) runs its driver in its own job (driver.where hc)",
+                  file=sys.stderr)
+            return 2
+        owner = run.serving()
+        if not owner.paths.gateway_file.exists():
+            print(f"error: {owner.dir} has no gateway (launch it first)", file=sys.stderr)
+            return 2
+        jobs = {"driver": L.submit(driver_job(run))}
+        (run.dir / "jobs.json").write_text(json.dumps({**jobs, "attached_to": str(owner.dir),
+                                                       "submitted_at": time.time()}, indent=1))
+        print(json.dumps({"run_dir": str(run.dir), "attached_to": str(owner.dir), **jobs}))
+        return 0
     from harnessforge.train import external as X
     if X.is_external(run):
         X.lend_for_run(run)                    # raises (nodes returned) if the engines don't fit
@@ -163,7 +178,7 @@ def cmd_stop(a) -> int:
     L = _launcher(run)
     if a.grace is None:
         a.grace = float(run.driver.get("stop_timeout", 900)) + 900
-    jobs = {k: v for k, v in _jobs(run).items() if k != "submitted_at"}
+    jobs = {k: v for k, v in _jobs(run).items() if k not in ("submitted_at", "attached_to")}
     if a.driver_only:
         return _stop_driver_only(run, L, jobs, grace=a.grace, restart=False)
     else:

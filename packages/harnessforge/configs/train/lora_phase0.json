@@ -1,0 +1,39 @@
+{
+ "_comment": "Multi-tenant LoRA Phase 0 (docs/multi-tenant-lora.md): Qwen3.5-4B LoRA gateway, 1 trainer + 1 rollout node, 4 adapter slots, rank 32. No platoon driver (held): the checks run as tinker SDK clients from a separate job (scripts in ~/hf-dev/lora-p0), which writes STOP when done.",
+ "extends": "abci-base.json",
+ "run_id": "platoon-lora-phase0-1",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-mtl/src",
+ "gateway": {
+  "train_mode": "lora",
+  "lora": {
+   "slots": 4,
+   "rank": 32,
+   "alpha": 32
+  },
+  "weight_sync": "broadcast",
+  "tp": 1,
+  "miles_src": "/home/aci18914wh/hf-dev/train/miles-tinker-dppo",
+  "rollout_nodes": 1,
+  "walltime": "4:00:00",
+  "max_tokens_per_gpu": 32768,
+  "sglang": {
+   "context-length": 32768
+  },
+  "lease_timeout_s": 90
+ },
+ "driver": {
+  "where": "gateway",
+  "hold": true
+ },
+ "export": {
+  "every": 0
+ },
+ "checkpoint": {
+  "every": 0
+ },
+ "stats": {
+  "wandb": {
+   "mode": "disabled"
+  }
+ }
+}

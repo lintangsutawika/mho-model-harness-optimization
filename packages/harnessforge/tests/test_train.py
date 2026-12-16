@@ -5,7 +5,8 @@ import pytest
 
 from harnessforge.train import __main__ as cli
 from harnessforge.train.config import OLD_RUN_MAPPING, TrainRun, merge
-from harnessforge.train.gateway import container_argv, gateway_job, serve_args, tinker_port
+from harnessforge.train.gateway import (LORA_DEFAULTS, container_argv, gateway_job, lora_config, serve_args,
+                                       tinker_port, train_mode, weight_sync)
 from harnessforge.train.platoon import (TRAIN_DEFAULTS, environment_entry, materialize, render_harness,
                                         select_tasks, train_config)
 
@@ -90,6 +91,62 @@ def test_serve_args_disk_delta_and_topology():
     naive.raw["gateway"]["weight_sync"] = "nccl?"
     with pytest.raises(ValueError):
         serve_args(naive, port=1, local_ckpt="/l")
+
+
+def test_serve_args_lora_mode():
+    naive = TrainRun.load(CONFIGS / "naive.json")
+    full = serve_args(naive, port=21234, local_ckpt="/local/x/hf-local")
+    assert train_mode(naive) == "full" and weight_sync(naive) == "disk-delta"
+    naive.raw["gateway"].pop("weight_sync", None)
+    naive.raw["gateway"].pop("tp", None)
+    naive.raw["gateway"]["train_mode"] = "lora"
+    naive.raw["gateway"]["lora"] = {"slots": 4, "targets": "linear_qkv,linear_proj,in_proj"}
+    a = serve_args(naive, port=21234, local_ckpt="/local/x/hf-local")
+    def val(flag):
+        return a[a.index(flag) + 1]
+    assert val("--tinker-train-mode") == "lora" and weight_sync(naive) == "broadcast"
+    assert val("--multi-lora-n-adapters") == "4" and val("--lora-rank") == str(LORA_DEFAULTS["rank"])
+    assert val("--lora-alpha") == "32" and val("--target-modules") == "linear_qkv,linear_proj,in_proj"
+    # TP1 by default (miles warns that TP>1 double-counts adapter grads over multi-call windows), no disk-delta
+    assert val("--tensor-model-parallel-size") == "1" and "--sequence-parallel" not in a
+    assert "--update-weight-transfer-mode" not in a and "--colocate" not in a
+    assert "--calculate-per-token-loss" not in a and "--offload-train" not in a
+    assert "--ref-load" not in a and "--ref-load" in full            # LoRA loads the base from --hf-checkpoint
+    assert val("--megatron-to-hf-mode") == "bridge" and "--no-gradient-accumulation-fusion" in a
+    assert val("--lora-dropout") == "0.0" and val("--sglang-lora-backend") == "triton"
+    # everything else matches full mode
+    strip = {"--tinker-train-mode", "--tensor-model-parallel-size", "--multi-lora-n-adapters", "--lora-rank",
+             "--lora-alpha", "--target-modules", "--update-weight-transfer-mode", "--update-weight-disk-dir",
+             "--update-weight-local-checkpoint-dir", "--update-weight-delta-encoding", "--ref-load",
+             "--lora-dropout", "--megatron-to-hf-mode", "--sglang-lora-backend"}
+    def rest(xs):
+        out, skip = [], False
+        for x in xs:
+            if skip:
+                skip = False
+                continue
+            if x in strip:
+                skip = True
+                continue
+            if x not in ("--sequence-parallel", "--no-gradient-accumulation-fusion"):
+                out.append(x)
+        return out
+    assert rest(a) == rest(full)
+    naive.raw["gateway"]["weight_sync"] = "disk-delta"
+    with pytest.raises(ValueError, match="broadcast"):
+        serve_args(naive, port=1, local_ckpt="/l")
+    naive.raw["gateway"]["weight_sync"] = "broadcast"
+    naive.raw["gateway"]["sglang"] = {"tokenizer-worker-num": 2}
+    with pytest.raises(ValueError, match="tokenizer"):
+        serve_args(naive, port=1, local_ckpt="/l")
+    naive.raw["gateway"]["sglang"] = {}
+    naive.raw["gateway"]["train_mode"] = "qlora"
+    with pytest.raises(ValueError):
+        serve_args(naive, port=1, local_ckpt="/l")
+    naive.raw["gateway"]["train_mode"] = "lora"
+    naive.raw["gateway"]["lora"] = {"slots": 0}
+    with pytest.raises(ValueError):
+        lora_config(naive)
 
 
 def test_gateway_job_and_container():

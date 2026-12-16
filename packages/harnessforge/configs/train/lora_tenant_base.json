@@ -1,0 +1,65 @@
+{
+ "_comment": "A tenant on the shared LoRA gateway platoon-lora-gw-1 (lora_gw.json): the v2 GRPO recipe (Dr. GRPO advantage, PPO clip) at smoke scale, with the LoRA learning rate. Its driver runs in its own rt_HC job with local sandboxes. The harness keeps its own mini.yaml (no agent_config override), so each tenant's harness behaves as it was gated in hfloop. stall_timeout (4500 s) stays above the rollout timeout (3600 s): one slow rollout must not read as a stall (2t2 tenant A stopped at step 9 under the inherited 1200 s).",
+ "extends": "naive_ext_64kcap_v2.json",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-mtl/src",
+ "gateway": {
+  "attach": "platoon-lora-gw-2"
+ },
+ "driver": {
+  "where": "hc",
+  "walltime": "8:00:00",
+  "resource": "rt_HC",
+  "stall_timeout": 4500
+ },
+ "sandboxes": {
+  "$replace": true,
+  "mode": "local"
+ },
+ "data": {
+  "dataset": "/home/aci18914wh/mho-model-harness-optimization/data-harbor/tmax-v11-train-heldout",
+  "seed": 0,
+  "limit": 300
+ },
+ "harness": {
+  "agent_config": null
+ },
+ "train": {
+  "batch_size": 4,
+  "max_training_steps": 10,
+  "max_staleness": 2,
+  "max_concurrent_rollouts": 24,
+  "optimizer": {
+   "learning_rate": 1e-05
+  },
+  "workflow_config": {
+   "group_size": 8,
+   "rollout_config": {
+    "timeout": 3600,
+    "inference_params": {
+     "max_completion_tokens": 8192
+    }
+   }
+  },
+  "context_window_length": 32768
+ },
+ "checkpoint": {
+  "every": 5,
+  "recovery_every": 5
+ },
+ "export": {
+  "every": 0
+ },
+ "stats": {
+  "wandb": {
+   "mode": "online",
+   "project": "mho-harness",
+   "group": "lora-2tenant-1",
+   "tags": [
+    "multi-tenant",
+    "lora-r32",
+    "gdn-targets",
+    "smoke"
+   ]
+  }
+ }
+}

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from harnessforge.train.config import TrainRun
-from harnessforge.train.gateway import _write_json, container_argv
+from harnessforge.train.gateway import _write_json, container_argv, weight_sync
 from harnessforge.train.guard import (STACKS_DIR, WATCHDOG_RC, StallGuard, collect_stacks, dump_stacks, log_tail,
                                       note_wandb, record_restart, restarts, stop_platoon, wandb_run_id)
 
@@ -36,6 +36,19 @@ KEEP_GATEWAY = "KEEP_GATEWAY"
 DRIVER_STOP = "DRIVER_STOP"
 
 TINKER_API_KEY = "tml-local"          # miles-tinker has no auth: the key only names the tenant
+
+
+def tinker_key(run: TrainRun) -> str:
+    """The run's Tinker tenant: driver.tinker_api_key; else its own `tml-<run_id>` when it shares a gateway (attached,
+    or the gateway runs LoRA slots), so tenants keep apart; else the single-tenant TINKER_API_KEY (full fine-tuning,
+    as every run before multi-tenancy, whose models a resumed driver must unload under the same key)."""
+    import re
+    from harnessforge.train.gateway import train_mode
+    if run.driver.get("tinker_api_key"):
+        return str(run.driver["tinker_api_key"])
+    if run.attach or train_mode(run.serving()) == "lora":
+        return "tml-" + re.sub(r"[^A-Za-z0-9-]+", "-", run.run_id)[:60]
+    return TINKER_API_KEY
 #: read from driver.wandb_env_file (only these names); passed to the platoon process env only
 WANDB_ENV_NAMES = ("WANDB_API_KEY", "WANDB_ENTITY")
 DEFAULT_WANDB_ENV_FILE = "~/mho-model-harness-optimization/mho-platoon-port/.env"
@@ -98,11 +111,12 @@ def _log(run: TrainRun, msg: str) -> None:
 
 def wait_gateway(run: TrainRun, timeout: float = 4 * 3600, poll: float = 15) -> dict[str, Any]:
     t0 = time.time()
+    gp = run.serving().paths                # an attached run waits on the owner's gateway
     while time.time() - t0 < timeout:
-        g = json.loads(run.paths.gateway_file.read_text()) if run.paths.gateway_file.exists() else {}
+        g = json.loads(gp.gateway_file.read_text()) if gp.gateway_file.exists() else {}
         if g.get("status") == "ready":
             return g
-        if g.get("status") == "stopped" or run.paths.stop_file.exists():
+        if g.get("status") == "stopped" or gp.stop_file.exists() or run.paths.stop_file.exists():
             raise RuntimeError(f"gateway ended before it was ready: {g}")
         time.sleep(poll)
     raise TimeoutError("gateway not ready")
@@ -125,7 +139,7 @@ def platoon_env(run: TrainRun, url: str, secrets: dict[str, str] | None = None) 
         # the stack-dump sitecustomize first (it chains to any other), then this package
         "PYTHONPATH": os.pathsep.join(p for p in (str(Path(hf_src) / "harnessforge" / "train" / "stackdump_site"),
                                                   hf_src, env.get("PYTHONPATH")) if p),
-        "TINKER_BASE_URL": url, "TINKER_API_KEY": TINKER_API_KEY,
+        "TINKER_BASE_URL": url, "TINKER_API_KEY": tinker_key(run),
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
         "PLATOON_NODE_SCRATCH": node_local, "PYTHONUNBUFFERED": "1",
         "HF_STACKDUMP_DIR": str(run.paths.logs / STACKS_DIR),
@@ -223,7 +237,7 @@ def release_previous_models(run: TrainRun, url: str, *, post=None, wait_s: float
 
     def _post(u: str, body: dict) -> int:
         req = urllib.request.Request(u, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "X-API-Key": TINKER_API_KEY})
+                                     headers={"Content-Type": "application/json", "X-API-Key": tinker_key(run)})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status
@@ -396,7 +410,7 @@ def run_driver_job(run_dir: str | Path) -> int:
         if final.exists():                                  # a previous driver's end marker
             final.rename(final.with_name(f"FINAL.{int(time.time())}"))
         if int(run.get("export", {}).get("every", 0)) > 0 and \
-                run.gateway.get("weight_sync", "disk-delta") == "disk-delta":
+                weight_sync(run.serving()) == "disk-delta":
             with open(P.logs / "export.log", "ab") as out:
                 exporter = subprocess.Popen(exporter_argv(run, follow=True), stdout=out,
                                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,

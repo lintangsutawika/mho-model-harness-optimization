@@ -1,0 +1,7 @@
+{
+ "_comment": "Phase 0 follow-up: lora_phase0 plus Qwen3.5 GatedDeltaNet in_proj as a LoRA target (24 of 32 layers are GDN).",
+ "extends": "lora_phase0.json",
+ "run_id": "platoon-lora-phase0-gdn",
+ "gateway": {"lora": {"slots": 4, "rank": 32, "alpha": 32,
+                      "targets": ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2", "in_proj"]}}
+}
