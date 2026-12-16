@@ -1,0 +1,27 @@
+{
+ "_comment": "MaxRL smoke race tenant A: toy-r1 candidate_0 harness, dppo.",
+ "extends": "lora_tenant_base.json",
+ "run_id": "platoon-lora-mx1-a-dppo--Qwen3.5-4B",
+ "gateway": {
+  "attach": "platoon-lora-gw-3"
+ },
+ "harness": {
+  "id": "base",
+  "dir": "/groups/gai51740/aci18914wh/mho/runs/hfloop-toy-r1/candidates/candidate_0/harness"
+ },
+ "algo": {
+  "loss": "dppo"
+ },
+ "stats": {
+  "wandb": {
+   "group": "lora-maxrl-smoke-1",
+   "tags": [
+    "multi-tenant",
+    "lora-r32",
+    "maxrl-smoke",
+    "dppo"
+   ]
+  }
+ },
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-maxrl/src"
+}

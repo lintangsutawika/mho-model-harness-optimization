@@ -1,0 +1,6 @@
+{
+ "_comment": "Shared LoRA gateway for the MaxRL smoke race (registers DPPO via lora_gw.json).",
+ "extends": "lora_gw.json",
+ "run_id": "platoon-lora-gw-3",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-maxrl/src"
+}

@@ -72,6 +72,25 @@ def _spec(s: JobSpec) -> dict:
 def cmd_launch(a) -> int:
     from harnessforge.train.gateway import gateway_job
     run = TrainRun.load(a.config)
+    if run.attach:
+        # a tenant on another run's gateway: only the driver job (its own run dir, logs, STOP, W&B run);
+        # checked before anything is written, so a refused launch leaves no run behind
+        if run.driver.get("where", "hc") != "hc" or a.no_driver:
+            print("error: an attached run (gateway.attach) runs its driver in its own job (driver.where hc)",
+                  file=sys.stderr)
+            return 2
+        owner = run.serving()
+        if not owner.paths.gateway_file.exists():
+            print(f"error: {owner.dir} has no gateway (launch it first)", file=sys.stderr)
+            return 2
+        # a custom loss runs in the OWNER's trainer: it must be registered there (gateway.custom_losses)
+        loss = run["train"].get("loss_fn", "ppo")
+        mine, theirs = run.gateway.get("custom_losses") or {}, owner.gateway.get("custom_losses") or {}
+        if loss in mine and theirs.get(loss) != mine[loss]:
+            print(f"error: loss {loss!r} is a custom loss ({mine[loss]}) that the gateway of {owner.run_id} does "
+                  f"not register (its custom_losses: {theirs}); add it there and relaunch the gateway",
+                  file=sys.stderr)
+            return 2
     if run.paths.config.exists() and not a.force:
         print(f"error: {run.dir} already has a run (use a new run_id, or --force to relaunch it)",
               file=sys.stderr)
@@ -85,15 +104,6 @@ def cmd_launch(a) -> int:
     run.paths.logs.mkdir(parents=True, exist_ok=True)
     L = _launcher(run)
     if run.attach:
-        # a tenant on another run's gateway: only the driver job (its own run dir, logs, STOP, W&B run)
-        if run.driver.get("where", "hc") != "hc" or a.no_driver:
-            print("error: an attached run (gateway.attach) runs its driver in its own job (driver.where hc)",
-                  file=sys.stderr)
-            return 2
-        owner = run.serving()
-        if not owner.paths.gateway_file.exists():
-            print(f"error: {owner.dir} has no gateway (launch it first)", file=sys.stderr)
-            return 2
         jobs = {"driver": L.submit(driver_job(run))}
         (run.dir / "jobs.json").write_text(json.dumps({**jobs, "attached_to": str(owner.dir),
                                                        "submitted_at": time.time()}, indent=1))
