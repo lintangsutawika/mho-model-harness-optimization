@@ -161,28 +161,48 @@ def trajectories_from_events(paths: Iterable[Path]) -> Iterator[tuple[str, dict]
             yield f"{path.name}:{tid}", traj
 
 
+def _scan_file(path: Path) -> tuple[int, list[dict]]:
+    """(trajectories, hit records) of one events file (a worker of the parallel scan)."""
+    n, out = 0, []
+    for key, traj in trajectories_from_events([path]):
+        n += 1
+        hits = scan(traj)
+        if hits:
+            out.append({"trajectory": key, "file": str(path), "task": traj["task"], "reward": _raw(traj),
+                        "hits": hits})
+    return n, out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m harnessforge.train.reward_guard")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="audit saved platoon rollouts (events*.jsonl[.gz]) for guard hits")
     s.add_argument("paths", nargs="+", type=Path)
     s.add_argument("--json", type=Path, help="write every hit here")
+    s.add_argument("--workers", type=int, default=1, help="files scanned in parallel (processes)")
     a = ap.parse_args(argv)
     files = [p for root in a.paths for p in ([root] if root.is_file() else
                                              sorted(root.rglob("events*.jsonl*")))]
-    n = rewarded = 0
+    n = 0
+    hits_out: list[dict] = []
+    if a.workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(a.workers) as ex:
+            for i, (k, hs) in enumerate(ex.map(_scan_file, files, chunksize=16)):
+                n += k
+                hits_out += hs
+                if (i + 1) % 5000 == 0:
+                    print(f"scanned {i + 1}/{len(files)} files", file=sys.stderr, flush=True)
+    else:
+        for f in files:
+            k, hs = _scan_file(f)
+            n += k
+            hits_out += hs
+    rewarded = sum(h["reward"] > 0 for h in hits_out)
     by_rule: dict[str, int] = {}
-    hits_out = []
-    for key, traj in trajectories_from_events(files):
-        n += 1
-        hits = scan(traj)
-        if not hits:
-            continue
-        r = _raw(traj)
-        rewarded += r > 0
-        for name in hits:
+    for h in hits_out:
+        for name in h["hits"]:
             by_rule[name] = by_rule.get(name, 0) + 1
-        hits_out.append({"trajectory": key, "task": traj["task"], "reward": r, "hits": hits})
     print(json.dumps({"files": len(files), "trajectories": n, "with_hits": len(hits_out),
                       "with_hits_and_reward": rewarded, "by_rule": by_rule}, indent=1))
     if a.json:
