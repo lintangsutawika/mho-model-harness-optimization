@@ -1,5 +1,5 @@
 {
- "_comment": "A tenant on the shared LoRA gateway platoon-lora-gw-1 (lora_gw.json): the v2 GRPO recipe (Dr. GRPO advantage, PPO clip) at smoke scale, with the LoRA learning rate. Its driver runs in its own rt_HC job with local sandboxes. The harness keeps its own mini.yaml (no agent_config override), so each tenant's harness behaves as it was gated in hfloop.",
+ "_comment": "A tenant on the shared LoRA gateway platoon-lora-gw-1 (lora_gw.json): the v2 GRPO recipe (Dr. GRPO advantage, PPO clip) at smoke scale, with the LoRA learning rate. Its driver runs in its own rt_HC job with local sandboxes. The harness keeps its own mini.yaml (no agent_config override), so each tenant's harness behaves as it was gated in hfloop. stall_timeout (4500 s) stays above the rollout timeout (3600 s): one slow rollout must not read as a stall (2t2 tenant A stopped at step 9 under the inherited 1200 s).",
  "extends": "naive_ext_64kcap_v2.json",
  "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-mtl/src",
  "gateway": {
@@ -8,7 +8,8 @@
  "driver": {
   "where": "hc",
   "walltime": "8:00:00",
-  "resource": "rt_HC"
+  "resource": "rt_HC",
+  "stall_timeout": 4500
  },
  "sandboxes": {
   "$replace": true,
