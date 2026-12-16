@@ -1,11 +1,14 @@
 {
- "_comment": "Shared multi-tenant LoRA gateway (no driver of its own): Qwen3.5-4B, 1 trainer + 1 rollout node, 4 slots, rank 32, GDN in_proj targets, 64k context. Tenants are separate runs with gateway.attach = this run_id. Stop it with `train stop` once the tenants are done.",
+ "_comment": "Shared multi-tenant LoRA gateway (no driver of its own): Qwen3.5-4B, 1 trainer + 1 rollout node, 4 slots, rank 32, GDN in_proj targets, 32k context. Tenants are separate runs with gateway.attach = this run_id. Stop it with `train stop` once the tenants are done. TP1 LoRA OOMs at 64k: one 64k-token micro-batch's LM-head logits (248k vocab, bf16) are ~32 GB on one GPU (run platoon-lora-gw-1, 2026-12-16); 64k needs TP2 or a chunked LM head.",
  "extends": "lora_phase0_gdn.json",
- "run_id": "platoon-lora-gw-1",
+ "run_id": "platoon-lora-gw-2",
  "gateway": {
   "lease_timeout_s": 3600,
   "walltime": "12:00:00",
-  "max_tokens_per_gpu": 65536,
-  "sglang": {"context-length": 65536}
+  "max_tokens_per_gpu": 32768,
+  "sglang": {
+   "context-length": 32768
+  },
+  "max_tokens_per_datum": 32768
  }
 }
