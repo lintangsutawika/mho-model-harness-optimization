@@ -1,5 +1,5 @@
 {
- "_comment": "DPPO + MaxRL advantage ((r - mean)/mean) + reward-hacking guard (zero hacked rewards). Full FT with the DPPO baseline's settings (naive_ext_64kcap_v2_dppo: tmax-v11-train-naive, 8x32, 200 steps, 64k enforced, toolcap 64, TITO + keep-thinking, lr 1e-6, TP2) on the DPPO2 layout: a 3-node pool n3maxrl, all 3 nodes lent (24 engines), fleet sbh-maxrl (6 rt_HC x 96 + 112 local). Code: harnessforge-main (MaxRL credit + guard; the baseline ran harnessforge-dppo).",
+ "_comment": "DPPO + MaxRL advantage ((r - mean)/mean) + reward-hacking guard (zero hacked rewards). Full FT with the DPPO baseline's settings (naive_ext_64kcap_v2_dppo: tmax-v11-train-naive, 8x32, 200 steps, 64k enforced, toolcap 64, TITO + keep-thinking, lr 1e-6, TP2) on the DPPO2 layout: a 3-node pool n3maxrl, all 3 nodes lent (24 engines), fleet sbh-maxrl (6 rt_HC x 96 + 112 local). Code: harnessforge-main (MaxRL credit + guard; the baseline ran harnessforge-dppo). 201 steps: the baseline runs stalled at their last step (empty final update), so step 200 is trained and exported here and step 201 is the throwaway.",
  "extends": "tmax_dppo.json",
  "run_id": "platoon-tmax-dppo-maxrl--Qwen3.5-4B",
  "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-main/src",
@@ -9,7 +9,11 @@
  },
  "rollout": {
   "pool_spec": "/home/aci18914wh/hf-dev/pool/scripts/pool-n3maxrl.json",
-  "lend_nodes": [0, 1, 2]
+  "lend_nodes": [
+   0,
+   1,
+   2
+  ]
  },
  "sandboxes": {
   "hosts_spec": "/home/aci18914wh/hf-dev/train/sandboxhost-maxrl.json"
@@ -18,6 +22,26 @@
   "algo": "DPPO (TV 0.1, ratio cap 10) + MaxRL advantage + reward guard (zero)",
   "compares_to": "platoon-grpo200-tmax-naive-uniform-noKL-64kcap-v2-dppo-ext--Qwen3.5-4B (DPPO, final step_199) and ...-64kcap-v2-ext (GRPO/PPO-clip, step_200)"
  },
- "stats": {"wandb": {"tags": ["no-KL", "external-engines", "platoon", "ctx64k-rolloutcap", "remote-sbx640", "toolcap64",
-                              "tito", "keepthink-tmpl", "ctxlimit-end", "v2", "dppo-tv0.1", "maxrl", "reward-guard-zero"]}}
+ "stats": {
+  "wandb": {
+   "tags": [
+    "no-KL",
+    "external-engines",
+    "platoon",
+    "ctx64k-rolloutcap",
+    "remote-sbx640",
+    "toolcap64",
+    "tito",
+    "keepthink-tmpl",
+    "ctxlimit-end",
+    "v2",
+    "dppo-tv0.1",
+    "maxrl",
+    "reward-guard-zero"
+   ]
+  }
+ },
+ "train": {
+  "max_training_steps": 201
+ }
 }
