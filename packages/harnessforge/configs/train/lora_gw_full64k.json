@@ -1,0 +1,20 @@
+{
+ "_comment": "Gateway for the full LoRA MaxRL-vs-DPPO run (lora_full64k_{dppo,dppo_maxrl}.json): the full-FT DPPO run's layout (naive_ext_64kcap_v2_dppo: 1 trainer + 3 rollout nodes, 24 engines, 64k context, TP2 + expandable segments) with gateway-managed engines (multi-LoRA needs them; LoRA refuses disk-delta, so no lent pool). The trainer takes the whole head node (TP2 x DP4) and serves both tenants in turn. Check the fit first: `train probe --tokens 65536 --datums 8 --loss dppo`.",
+ "extends": "lora_gw.json",
+ "run_id": "platoon-lora-gwfull64k-1",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-main/src",
+ "gateway": {
+  "tp": 2,
+  "trainer_gpus": 8,
+  "rollout_nodes": 3,
+  "walltime": "72:00:00",
+  "max_tokens_per_gpu": 65536,
+  "max_tokens_per_datum": 65536,
+  "sglang": {
+   "context-length": 65536
+  },
+  "env": {
+   "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+  }
+ }
+}

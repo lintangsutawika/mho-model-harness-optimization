@@ -1,0 +1,39 @@
+{
+ "_comment": "Full run, tenant A: the full-FT DPPO run's recipe (tmax_dppo.json = naive_ext_64kcap_v2 + DPPO: tmax-v11-train-naive, 8 tasks x 32 rollouts, 200 steps, 64k enforced at rollout, toolcap 64, TITO + keep-thinking template, Dr. GRPO advantage) as a rank-32 LoRA tenant on platoon-lora-gwfull64k-1. Differences from the full-FT run: LoRA (lr 1e-5 = 10x the full-FT 1e-6), the trainer is shared with tenant B, the driver runs in its own rt_HC job, and the sandboxes are the shared fleet sbh-lora-full (lora-full.json) plus local slots on the driver node.",
+ "extends": "tmax_dppo.json",
+ "run_id": "platoon-lora-full64k-dppo--Qwen3.5-4B",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-main/src",
+ "gateway": {
+  "attach": "platoon-lora-gwfull64k-1"
+ },
+ "driver": {
+  "where": "hc",
+  "resource": "rt_HC",
+  "walltime": "72:00:00",
+  "stall_timeout": 4500
+ },
+ "sandboxes": {
+  "mode": "remote",
+  "hosts_spec": "/home/aci18914wh/hf-dev/train/harnessforge-main/configs/sandboxhost/lora-full.json",
+  "local_slots": 32
+ },
+ "train": {
+  "optimizer": {
+   "learning_rate": 1e-05
+  }
+ },
+ "stats": {
+  "wandb": {
+   "group": "lora-full64k-1",
+   "tags": [
+    "multi-tenant",
+    "lora-r32",
+    "gdn-targets",
+    "ctx64k-rolloutcap",
+    "toolcap64",
+    "full-run",
+    "dppo"
+   ]
+  }
+ }
+}

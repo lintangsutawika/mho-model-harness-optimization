@@ -1,0 +1,10 @@
+{
+ "_comment": "One-node fit check for lora_gw_full64k.json: the same trainer settings (TP2, 64k, expandable segments) on 4 GPUs (DP2; per-GPU memory is set by TP, not DP) plus 4 engines. Held driver; run `train probe --tokens 65536 --datums 8 --loss dppo`, then `train stop`.",
+ "extends": "lora_gw_full64k.json",
+ "run_id": "platoon-lora-gw64k-probe-1",
+ "gateway": {
+  "trainer_gpus": 4,
+  "rollout_nodes": 0,
+  "walltime": "4:00:00"
+ }
+}

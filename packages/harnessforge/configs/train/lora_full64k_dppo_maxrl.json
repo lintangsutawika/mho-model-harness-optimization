@@ -1,0 +1,24 @@
+{
+ "_comment": "Full run, tenant B: tenant A (lora_full64k_dppo.json) with the MaxRL advantage ((r - mean)/mean) and the reward-hacking guard zeroing hacked rewards; the LoRA counterpart of tmax_dppo_maxrl.json.",
+ "extends": "lora_full64k_dppo.json",
+ "run_id": "platoon-lora-full64k-dppo-maxrl--Qwen3.5-4B",
+ "algo": {
+  "advantage": "maxrl",
+  "reward_guard": "zero"
+ },
+ "stats": {
+  "wandb": {
+   "tags": [
+    "multi-tenant",
+    "lora-r32",
+    "gdn-targets",
+    "ctx64k-rolloutcap",
+    "toolcap64",
+    "full-run",
+    "dppo",
+    "maxrl",
+    "reward-guard-zero"
+   ]
+  }
+ }
+}

@@ -1,0 +1,25 @@
+{
+ "_comment": "Sandbox hosts shared by both full-run LoRA tenants (lora_full64k_*): 2 x 640 concurrent rollouts = 1280 <= 13 rt_HC x 96 + 2 x 32 local slots on the driver nodes (1312). Same host settings as grpo-train.json.",
+ "fleet_id": "sbh-lora-full",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 13,
+ "slots_per_host": 96,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-main/src",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/mho/hpc-sandbox-images",
+  "max_starting": 16,
+  "fakeroot": true,
+  "allow_network_none": true,
+  "sysdeps": "/groups/gai51740/aci18914wh/mho/sysdeps/jammy-harbor-deps-2"
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "72:00:00",
+  "name_prefix": "hfsbh"
+ }
+}
