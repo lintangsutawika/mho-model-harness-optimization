@@ -1,0 +1,23 @@
+{
+ "_comment": "lora_maxrl_b.json at a 131072-token context (per-call max_tokens 16384, as naive_ext_131k.json) on the one-node 131k LoRA gateway.",
+ "extends": "lora_maxrl_b.json",
+ "run_id": "platoon-lora-mx131k-b-dppo-maxrl--Qwen3.5-4B",
+ "gateway": {
+  "attach": "platoon-lora-gw131k-1"
+ },
+ "train": {
+  "context_window_length": 131072,
+  "workflow_config": {
+   "rollout_config": {
+    "inference_params": {
+     "max_completion_tokens": 16384
+    }
+   }
+  }
+ },
+ "stats": {
+  "wandb": {
+   "group": "lora-maxrl-131k-1"
+  }
+ }
+}

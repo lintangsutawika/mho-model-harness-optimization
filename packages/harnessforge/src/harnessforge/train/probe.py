@@ -32,22 +32,30 @@ def main(argv=None) -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--tokens", type=int, default=131072)
     ap.add_argument("--steps", type=int, default=2)
+    ap.add_argument("--datums", type=int, default=1,
+                    help="datums per forward_backward: the first is --tokens long, the rest random in "
+                         "[tokens/4, tokens] (a real batch fragments memory more than one datum does)")
+    ap.add_argument("--loss", default="ppo")
+    ap.add_argument("--loss-config", default='{"clip_low_threshold": 0.8, "clip_high_threshold": 1.28}')
+    ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--out")
     a = ap.parse_args(argv)
     n = a.tokens - 1                       # model_input + 1 target = tokens
     sc = tinker.ServiceClient(base_url=a.url)
-    tc = sc.create_lora_training_client(base_model=a.model, rank=32)
-    results = {"tokens": a.tokens, "steps": []}
+    tc = sc.create_lora_training_client(base_model=a.model, rank=a.rank)
+    results = {"tokens": a.tokens, "datums": a.datums, "loss": a.loss, "steps": []}
+    rng = random.Random(0)
     try:
         for i in range(a.steps):
             t0 = time.time()
-            fb = tc.forward_backward([datum(types, n, seed=i)], loss_fn="ppo",
-                                     loss_fn_config={"clip_low_threshold": 0.8, "clip_high_threshold": 1.28}).result()
+            lens = [n] + [rng.randrange(a.tokens // 4, a.tokens) - 1 for _ in range(a.datums - 1)]
+            batch = [datum(types, k, seed=i * 1000 + j) for j, k in enumerate(lens)]
+            fb = tc.forward_backward(batch, loss_fn=a.loss, loss_fn_config=json.loads(a.loss_config)).result()
             t1 = time.time()
             op = tc.optim_step(types.AdamParams(learning_rate=0.0)).result()
             t2 = time.time()
             m = dict(getattr(op, "metrics", {}) or {})
-            step = {"forward_backward_s": round(t1 - t0, 1), "optim_step_s": round(t2 - t1, 1),
+            step = {"datum_tokens": [k + 1 for k in lens], "forward_backward_s": round(t1 - t0, 1), "optim_step_s": round(t2 - t1, 1),
                     "fb_metrics": dict(getattr(fb, "metrics", {}) or {}),
                     "optim_metrics": {k: m[k] for k in sorted(m)}}
             results["steps"].append(step)

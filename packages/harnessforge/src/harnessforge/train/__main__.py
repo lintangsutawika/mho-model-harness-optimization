@@ -323,10 +323,19 @@ def cmd_probe(a) -> int:
     hf_src = run.get("harnessforge_src") or str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "PYTHONPATH": hf_src, "TINKER_API_KEY": "tml-local",
            "no_proxy": f"{g['ip']},127.0.0.1"}
-    out = run.paths.logs / f"probe-{a.tokens}.json"
+    out = run.paths.logs / f"probe-{a.tokens}x{a.datums}.json"
+    t = run["train"]
+    # the run's own loss (a gateway-only run, e.g. a shared LoRA gateway, has the default ppo)
+    if a.loss:
+        loss = ["--loss", a.loss, *(["--loss-config", a.loss_config] if a.loss_config else [])]
+    else:
+        loss = ["--loss", t["loss_fn"], "--loss-config", json.dumps(t.get("loss_fn_config") or {})] \
+            if t.get("loss_fn") else []
     return subprocess.call([py, "-m", "harnessforge.train.probe", "--url", g["url"],
                             "--model", run["model"]["name"], "--tokens", str(a.tokens),
-                            "--steps", str(a.steps), "--out", str(out)], env=env)
+                            "--steps", str(a.steps), "--datums", str(a.datums), *loss,
+                            "--rank", str(int((run.gateway.get("lora") or {}).get("rank", 32))),
+                            "--out", str(out)], env=env)
 
 
 def cmd_mapping(a) -> int:
@@ -372,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--run-dir", required=True)
     pr.add_argument("--tokens", type=int, default=131072)
     pr.add_argument("--steps", type=int, default=2)
+    pr.add_argument("--datums", type=int, default=1)
+    pr.add_argument("--loss", help="loss_fn (default: the run's train.loss_fn, else ppo)")
+    pr.add_argument("--loss-config", help="loss_fn_config JSON (with --loss)")
     sub.add_parser("mapping")
     a = ap.parse_args(argv)
     if a.cmd == "gateway-job":
