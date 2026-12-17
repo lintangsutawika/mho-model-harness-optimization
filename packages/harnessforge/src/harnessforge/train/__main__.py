@@ -319,7 +319,10 @@ def cmd_probe(a) -> int:
     if g.get("status") != "ready":
         print(f"gateway not ready: {g.get('status')}", file=sys.stderr)
         return 2
-    py = str(Path(run.driver.get("platoon", "platoon")).with_name("python"))
+    # builds.platoon (the DPPO-capable venv, it runs every loss) first: a gateway-only run's driver.platoon
+    # keeps the base default, whose tinker SDK rejects custom loss names such as dppo
+    platoon = (run.get("builds") or {}).get("platoon") or run.driver.get("platoon", "platoon")
+    py = str(Path(platoon).with_name("python"))
     hf_src = run.get("harnessforge_src") or str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "PYTHONPATH": hf_src, "TINKER_API_KEY": "tml-local",
            "no_proxy": f"{g['ip']},127.0.0.1"}
