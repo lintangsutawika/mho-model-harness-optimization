@@ -80,6 +80,9 @@ def render_harness(run: TrainRun, prepare: Sequence[str]) -> Path:
                        keep_children=bool(run.get("env", {}).get("harbor_keep_processes", True)))
 
 
+CREDIT_ALIASES = {"maxrl": "harnessforge.train.credit:MaxRL"}
+
+
 def environment_entry(run: TrainRun, tasks: Sequence[str], spec: Path) -> dict[str, Any]:
     env = run.get("env", {})
     provider = env.get("provider", DEFAULT_PROVIDER)
@@ -93,6 +96,19 @@ def environment_entry(run: TrainRun, tasks: Sequence[str], spec: Path) -> dict[s
         provider_options.update(remote_options)
     if provider in POD_PROVIDERS:
         provider_options.setdefault("keep_agent_processes", bool(env.get("harbor_keep_processes", True)))
+    extra: dict[str, Any] = {}
+    credit = env.get("credit")
+    if credit:
+        # "maxrl" (harnessforge.train.credit:MaxRL), a platoon name ("group", "keyed") or "module:Class"
+        extra["credit"] = CREDIT_ALIASES.get(credit, credit)
+        if env.get("credit_options"):
+            extra["credit_options"] = dict(env["credit_options"])
+    guard = env.get("reward_guard")
+    if guard:
+        from harnessforge.train.reward_guard import PROCESSORS
+        if guard not in PROCESSORS:
+            raise ValueError(f"env.reward_guard must be one of {sorted(PROCESSORS)} (or unset), not {guard!r}")
+        extra["reward_processor"] = PROCESSORS[guard]
     return {
         "name": "harnessforge",
         "service": "harbor",
@@ -113,6 +129,7 @@ def environment_entry(run: TrainRun, tasks: Sequence[str], spec: Path) -> dict[s
         # a prompt over train.context_window_length is refused by platoon's gateway; "grade" scores
         # the trajectory as a policy failure (reward 0, reason context_overflow)
         "on_context_overflow": env.get("on_context_overflow", "grade"),
+        **extra,
     }
 
 

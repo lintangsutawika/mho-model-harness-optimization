@@ -1,0 +1,8 @@
+{
+ "_comment": "Dr. GRPO: PPO clip loss, advantage r - mean (no std). What naive_ext_64kcap_v2.json ran.",
+ "extends": "naive_ext_64kcap_v2.json",
+ "run_id": "platoon-tmax-drgrpo--Qwen3.5-4B",
+ "algo": {
+  "loss": "ppo"
+ }
+}

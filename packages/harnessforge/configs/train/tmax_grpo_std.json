@@ -1,0 +1,9 @@
+{
+ "_comment": "Original GRPO: PPO clip loss, advantage (r - mean) / (std + eps).",
+ "extends": "naive_ext_64kcap_v2.json",
+ "run_id": "platoon-tmax-grpo-std--Qwen3.5-4B",
+ "algo": {
+  "loss": "ppo",
+  "advantage": "std"
+ }
+}

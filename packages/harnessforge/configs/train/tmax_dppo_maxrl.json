@@ -1,0 +1,9 @@
+{
+ "_comment": "DPPO + MaxRL advantage ((r - mean)/mean) + reward-hacking guard (zero hacked rewards).",
+ "extends": "tmax_dppo.json",
+ "run_id": "platoon-tmax-dppo-maxrl--Qwen3.5-4B",
+ "algo": {
+  "advantage": "maxrl",
+  "reward_guard": "zero"
+ }
+}

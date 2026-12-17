@@ -65,6 +65,20 @@ def test_shipped_configs_resolve():
     assert len(OLD_RUN_MAPPING) > 20 and all(len(r) == 4 for r in OLD_RUN_MAPPING)
 
 
+def test_one_node_gateway():
+    from harnessforge.train.gateway import gateway_job
+    run = TrainRun.load(CONFIGS / "lora_gw_maxrl.json")
+    a = serve_args(run, port=1, local_ckpt="/x")
+    assert a[a.index("--actor-num-gpus-per-node") + 1] == "4" and a[a.index("--rollout-num-gpus") + 1] == "4"
+    assert gateway_job(run).nodes == 1
+    two = TrainRun.from_dict({**run.raw, "gateway": {**run.gateway, "trainer_gpus": 8, "rollout_nodes": 1}})
+    b = serve_args(two, port=1, local_ckpt="/x")
+    assert b[b.index("--actor-num-gpus-per-node") + 1] == "8" and b[b.index("--rollout-num-gpus") + 1] == "8"
+    for bad in ({"trainer_gpus": 8, "rollout_nodes": 0}, {"trainer_gpus": 3}):
+        with pytest.raises(ValueError):
+            serve_args(TrainRun.from_dict({**run.raw, "gateway": {**run.gateway, **bad}}), port=1, local_ckpt="/x")
+
+
 def test_merge():
     assert merge({"a": {"b": 1, "c": 2}, "l": [1]}, {"a": {"c": 3}, "l": [2]}) == {"a": {"b": 1, "c": 3}, "l": [2]}
 
@@ -281,3 +295,81 @@ def test_dppo_run_config_is_v2_but_the_loss():
         return d
 
     assert strip(dppo) == strip(v2)
+
+
+def test_environment_entry_credit_and_guard(run, tmp_path):
+    e = environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+    assert "credit" not in e and "reward_processor" not in e                    # default: unchanged
+    run.raw.setdefault("env", {}).update({"credit": "maxrl", "credit_options": {"min_mean": 0.0},
+                                          "reward_guard": "zero"})
+    e = environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+    assert e["credit"] == "harnessforge.train.credit:MaxRL" and e["credit_options"] == {"min_mean": 0.0}
+    assert e["reward_processor"] == "harnessforge.train.reward_guard:zero"
+    run.raw["env"].update({"credit": "keyed", "reward_guard": "flag"})
+    e = environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+    assert e["credit"] == "keyed" and e["reward_processor"].endswith(":flag")
+    run.raw["env"]["reward_guard"] = "strict"
+    with pytest.raises(ValueError):
+        environment_entry(run, ["task_000"], tmp_path / "spec.toml")
+
+
+# --------------------------------------------------------------------------------------------- algo presets
+def _strip(raw):
+    return {k: v for k, v in raw.items() if k not in ("run_id", "algo", "algo_applied", "builds")}
+
+
+def test_algo_dppo_reproduces_the_dppo_config():
+    hand = TrainRun.load(CONFIGS / "naive_ext_64kcap_v2_dppo.json").raw
+    algo = TrainRun.load(CONFIGS / "tmax_dppo.json").raw
+    # the algorithm lives in train / env / gateway / driver; the hand config also pinned its own deployment
+    # (harnessforge_src, sandboxes spec, labels), which algo does not touch
+    for sec in ("train", "env", "gateway", "driver", "model", "data"):
+        assert algo.get(sec) == hand.get(sec), sec
+
+
+def test_algo_variants():
+    from harnessforge.train.platoon import environment_entry
+    m = TrainRun.load(CONFIGS / "tmax_dppo_maxrl.json")
+    assert m["train"]["loss_fn"] == "dppo" and m["env"]["credit"] == "harnessforge.train.credit:MaxRL"
+    assert m["env"]["reward_guard"] == "zero" and m.gateway["custom_losses"]["dppo"].endswith("dppo_loss")
+    g = TrainRun.load(CONFIGS / "tmax_grpo_std.json")
+    assert g["train"]["loss_fn"] == "ppo" and g["train"]["loss_fn_config"] == {"clip_low_threshold": 0.8,
+                                                                                "clip_high_threshold": 1.28}
+    assert g["env"]["credit"] == "harnessforge.train.credit:GroupStd" and "custom_losses" not in g.gateway
+    dr = TrainRun.load(CONFIGS / "tmax_drgrpo.json")
+    assert dr["train"]["loss_fn"] == "ppo" and "credit" not in dr["env"] and "reward_guard" not in dr["env"]
+    # the drgrpo preset only swaps builds against the hand-written GRPO v2 config
+    v2 = TrainRun.load(CONFIGS / "naive_ext_64kcap_v2.json").raw
+    diff = {k for k in _strip(dr.raw) if _strip(dr.raw)[k] != v2.get(k)}
+    assert diff <= {"gateway", "driver", "train"}
+    assert dr.gateway["miles_src"].endswith("miles-tinker-dppo") and dr.driver["platoon"].endswith("platoon-dppo-venv/bin/platoon")
+
+
+def test_algo_run_json_round_trips(tmp_path):
+    # every job reloads <run>/run.json: the expanded config must load again unchanged (it once raised a conflict)
+    for name in ("tmax_dppo.json", "tmax_dppo_maxrl.json", "tmax_grpo_std.json", "tmax_drgrpo.json"):
+        run = TrainRun.load(CONFIGS / name)
+        assert "algo" not in run.raw and run.raw["algo_applied"]
+        f = tmp_path / name
+        f.write_text(json.dumps(run.raw))
+        assert TrainRun.load(f).raw == run.raw
+
+
+def test_algo_validation(tmp_path):
+    base = json.loads((CONFIGS / "tmax_dppo.json").read_text())
+    def load(**over):
+        d = {**base, **over}
+        f = tmp_path / "c.json"
+        f.write_text(json.dumps(d))
+        (tmp_path / "naive_ext_64kcap_v2.json").write_text((CONFIGS / "naive_ext_64kcap_v2.json").read_text())
+        for parent in ("naive_ext_64kcap.json", "naive_ext.json", "naive.json", "abci-base.json"):
+            (tmp_path / parent).write_text((CONFIGS / parent).read_text())
+        return TrainRun.load(f)
+    assert load(algo={"loss": "dppo", "loss_config": {"threshold": 0.2}})["train"]["loss_fn_config"] == \
+        {"threshold": 0.2, "ratio_cap": 10.0}
+    for bad in ({"loss": "grpo"}, {"advantage": "rank"}, {"reward_guard": "on"}, {"lr": 1},
+                {"advantage": "mean", "advantage_options": {"x": 1}}):
+        with pytest.raises(ValueError):
+            load(algo=bad)
+    with pytest.raises(ValueError, match="one place"):
+        load(train={"loss_fn": "ppo"})

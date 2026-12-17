@@ -1,0 +1,19 @@
+{
+ "_comment": "Shared multi-tenant LoRA gateway at a 131072-token context, one node: trainer on 4 GPUs at TP4 (sequence parallel; vocab-parallel LM head, so the 131k logits are split 4 ways) plus 4 TP1 engines on the node's other GPUs. The full-FT 131k recipe (naive_ext_131k.json: TP4 + expandable segments; TP2 OOMed on a real batch). Check with `train probe --tokens 131072 --datums 4 --loss dppo` before attaching tenants.",
+ "extends": "lora_gw.json",
+ "run_id": "platoon-lora-gw131k-1",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-maxrl/src",
+ "gateway": {
+  "tp": 4,
+  "trainer_gpus": 4,
+  "rollout_nodes": 0,
+  "max_tokens_per_gpu": 131072,
+  "max_tokens_per_datum": 131072,
+  "sglang": {
+   "context-length": 131072
+  },
+  "env": {
+   "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+  }
+ }
+}

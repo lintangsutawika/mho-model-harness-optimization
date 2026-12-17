@@ -60,9 +60,32 @@ def tinker_port(run: TrainRun, job_id: str = "") -> int:
 
 
 def rollout_nodes(run: TrainRun) -> int:
-    """Nodes the gateway job runs miles-managed engines on (0 in external mode)."""
+    """Nodes the gateway job runs miles-managed engines on besides the trainer node (0 in external mode, or
+    when gateway.trainer_gpus < 8 puts every engine on the trainer node)."""
     from harnessforge.train.external import is_external
     return 0 if is_external(run) else int(run.gateway.get("rollout_nodes", 1))
+
+
+def trainer_gpus(run: TrainRun) -> int:
+    """gateway.trainer_gpus: GPUs of the first node the trainer uses (default 8, the whole node). Below 8, miles
+    places engines on the node's other GPUs (one placement group: trainer first, engines after), so
+    {"trainer_gpus": 4, "rollout_nodes": 0} is a one-node gateway: easier to schedule on a busy reservation."""
+    from harnessforge.train.external import is_external
+    n = int(run.gateway.get("trainer_gpus", 8))
+    if n not in (1, 2, 4, 8):
+        raise ValueError(f"gateway.trainer_gpus must be 1, 2, 4 or 8, not {n}")
+    if n < 8 and is_external(run):
+        raise ValueError("gateway.trainer_gpus < 8 shares the node with miles-managed engines; not with external ones")
+    if n == 8 and not is_external(run) and rollout_nodes(run) < 1:
+        raise ValueError("gateway.rollout_nodes 0 needs gateway.trainer_gpus < 8 (engines on the trainer node)")
+    if n % int(run.gateway.get("tp", 1 if train_mode(run) == "lora" else 2)):
+        raise ValueError("gateway.trainer_gpus must be a multiple of gateway.tp")
+    return n
+
+
+def rollout_gpus(run: TrainRun) -> int:
+    """GPUs for miles-managed engines: the rollout nodes plus what the trainer leaves of its node."""
+    return 8 * rollout_nodes(run) + (8 - trainer_gpus(run))
 
 
 TRAIN_MODES = ("full", "lora")
@@ -105,7 +128,6 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
     g, m = run.gateway, run["model"]
     from harnessforge.train.external import engine_addrs, engine_local_dir, is_external
     external = is_external(run)
-    R = rollout_nodes(run)
     if external:
         # attached pool engines: the host-local checkpoint dir is on the ENGINE hosts, run-unique
         local_ckpt = engine_local_dir(run)
@@ -149,9 +171,9 @@ def serve_args(run: TrainRun, *, port: int, local_ckpt: str,
         "--rollout-num-gpus-per-engine", "1",
         "--pause-generation-mode", "retract",
         "--update-weight-buffer-size", str(int(g.get("update_weight_buffer_size", 1 << 30))),
-        "--num-gpus-per-node", "8", "--actor-num-nodes", "1", "--actor-num-gpus-per-node", "8",
+        "--num-gpus-per-node", "8", "--actor-num-nodes", "1", "--actor-num-gpus-per-node", str(trainer_gpus(run)),
         # external: miles derives --rollout-num-gpus from the engine count (and refuses another)
-        *([] if external else ["--rollout-num-gpus", str(8 * R)]),
+        *([] if external else ["--rollout-num-gpus", str(rollout_gpus(run))]),
         "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
         "--accumulate-allreduce-grads-in-fp32", "--attention-softmax-in-fp32",
         "--attention-backend", "flash",

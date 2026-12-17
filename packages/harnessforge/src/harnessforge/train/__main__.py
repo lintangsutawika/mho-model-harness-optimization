@@ -72,6 +72,25 @@ def _spec(s: JobSpec) -> dict:
 def cmd_launch(a) -> int:
     from harnessforge.train.gateway import gateway_job
     run = TrainRun.load(a.config)
+    if run.attach:
+        # a tenant on another run's gateway: only the driver job (its own run dir, logs, STOP, W&B run);
+        # checked before anything is written, so a refused launch leaves no run behind
+        if run.driver.get("where", "hc") != "hc" or a.no_driver:
+            print("error: an attached run (gateway.attach) runs its driver in its own job (driver.where hc)",
+                  file=sys.stderr)
+            return 2
+        owner = run.serving()
+        if not owner.paths.gateway_file.exists():
+            print(f"error: {owner.dir} has no gateway (launch it first)", file=sys.stderr)
+            return 2
+        # a custom loss runs in the OWNER's trainer: it must be registered there (gateway.custom_losses)
+        loss = run["train"].get("loss_fn", "ppo")
+        mine, theirs = run.gateway.get("custom_losses") or {}, owner.gateway.get("custom_losses") or {}
+        if loss in mine and theirs.get(loss) != mine[loss]:
+            print(f"error: loss {loss!r} is a custom loss ({mine[loss]}) that the gateway of {owner.run_id} does "
+                  f"not register (its custom_losses: {theirs}); add it there and relaunch the gateway",
+                  file=sys.stderr)
+            return 2
     if run.paths.config.exists() and not a.force:
         print(f"error: {run.dir} already has a run (use a new run_id, or --force to relaunch it)",
               file=sys.stderr)
@@ -85,15 +104,6 @@ def cmd_launch(a) -> int:
     run.paths.logs.mkdir(parents=True, exist_ok=True)
     L = _launcher(run)
     if run.attach:
-        # a tenant on another run's gateway: only the driver job (its own run dir, logs, STOP, W&B run)
-        if run.driver.get("where", "hc") != "hc" or a.no_driver:
-            print("error: an attached run (gateway.attach) runs its driver in its own job (driver.where hc)",
-                  file=sys.stderr)
-            return 2
-        owner = run.serving()
-        if not owner.paths.gateway_file.exists():
-            print(f"error: {owner.dir} has no gateway (launch it first)", file=sys.stderr)
-            return 2
         jobs = {"driver": L.submit(driver_job(run))}
         (run.dir / "jobs.json").write_text(json.dumps({**jobs, "attached_to": str(owner.dir),
                                                        "submitted_at": time.time()}, indent=1))
@@ -309,14 +319,26 @@ def cmd_probe(a) -> int:
     if g.get("status") != "ready":
         print(f"gateway not ready: {g.get('status')}", file=sys.stderr)
         return 2
-    py = str(Path(run.driver.get("platoon", "platoon")).with_name("python"))
+    # builds.platoon (the DPPO-capable venv, it runs every loss) first: a gateway-only run's driver.platoon
+    # keeps the base default, whose tinker SDK rejects custom loss names such as dppo
+    platoon = (run.get("builds") or {}).get("platoon") or run.driver.get("platoon", "platoon")
+    py = str(Path(platoon).with_name("python"))
     hf_src = run.get("harnessforge_src") or str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "PYTHONPATH": hf_src, "TINKER_API_KEY": "tml-local",
            "no_proxy": f"{g['ip']},127.0.0.1"}
-    out = run.paths.logs / f"probe-{a.tokens}.json"
+    out = run.paths.logs / f"probe-{a.tokens}x{a.datums}.json"
+    t = run["train"]
+    # the run's own loss (a gateway-only run, e.g. a shared LoRA gateway, has the default ppo)
+    if a.loss:
+        loss = ["--loss", a.loss, *(["--loss-config", a.loss_config] if a.loss_config else [])]
+    else:
+        loss = ["--loss", t["loss_fn"], "--loss-config", json.dumps(t.get("loss_fn_config") or {})] \
+            if t.get("loss_fn") else []
     return subprocess.call([py, "-m", "harnessforge.train.probe", "--url", g["url"],
                             "--model", run["model"]["name"], "--tokens", str(a.tokens),
-                            "--steps", str(a.steps), "--out", str(out)], env=env)
+                            "--steps", str(a.steps), "--datums", str(a.datums), *loss,
+                            "--rank", str(int((run.gateway.get("lora") or {}).get("rank", 32))),
+                            "--out", str(out)], env=env)
 
 
 def cmd_mapping(a) -> int:
@@ -362,6 +384,9 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--run-dir", required=True)
     pr.add_argument("--tokens", type=int, default=131072)
     pr.add_argument("--steps", type=int, default=2)
+    pr.add_argument("--datums", type=int, default=1)
+    pr.add_argument("--loss", help="loss_fn (default: the run's train.loss_fn, else ppo)")
+    pr.add_argument("--loss-config", help="loss_fn_config JSON (with --loss)")
     sub.add_parser("mapping")
     a = ap.parse_args(argv)
     if a.cmd == "gateway-job":

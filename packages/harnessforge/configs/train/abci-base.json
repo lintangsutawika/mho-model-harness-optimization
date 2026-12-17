@@ -8,6 +8,12 @@
   "queue": "R9920261300",
   "account": "gai51740"
  },
+ "builds": {
+  "_comment": "Builds an `algo` run uses (apply_algo): the DPPO-capable miles-tinker and platoon venv run every loss.",
+  "miles_src": "/home/aci18914wh/hf-dev/train/miles-tinker-dppo",
+  "platoon": "/home/aci18914wh/hf-dev/train/platoon-dppo-venv/bin/platoon",
+  "chat_template": "/home/aci18914wh/hf-dev/train/platoon-dppo-venv/templates/qwen3.5-keep-thinking-v1.jinja"
+ },
  "model": {
   "name": "Qwen/Qwen3.5-4B",
   "hf_checkpoint": "/home/aci18914wh/.cache/huggingface/hub/models--Qwen--Qwen3.5-4B/snapshots/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",

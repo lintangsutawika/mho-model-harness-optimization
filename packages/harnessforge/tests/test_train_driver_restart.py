@@ -107,3 +107,24 @@ def test_attached_tenant_runs(tmp_path, monkeypatch):
     owner.paths.gateway_file.unlink()
     pb = tmp_path / "tenant-b.json"
     assert cli.main(["launch", "--config", str(pb)]) == 2
+
+
+def test_attached_tenant_needs_the_owners_custom_loss(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    def write(name, **over):
+        cfg = json.loads((CONFIGS / name).read_text())
+        cfg.update(extends=str(CONFIGS / cfg["extends"]), runs_root=str(runs), **over)
+        p = tmp_path / f"{over['run_id']}.json"
+        p.write_text(json.dumps(cfg))
+        return p
+    owner = TrainRun.load(write("lora_phase0.json", run_id="gw"))     # registers no custom loss
+    owner.write()
+    owner.paths.gateway_file.write_text(json.dumps({"status": "starting"}))
+    monkeypatch.setattr(cli, "_launcher", lambda run: type("L", (), {"submit": lambda self, j: "1.pbs"})())
+    dppo = write("tmax_dppo.json", run_id="t-dppo", gateway={"attach": "gw"}, driver={"where": "hc"})
+    assert cli.main(["launch", "--config", str(dppo)]) == 2
+    ppo = write("tmax_drgrpo.json", run_id="t-ppo", gateway={"attach": "gw"}, driver={"where": "hc"})
+    assert cli.main(["launch", "--config", str(ppo)]) == 0
+    owner.raw["gateway"]["custom_losses"] = {"dppo": "harnessforge.train.losses.dppo:dppo_loss"}
+    owner.write()
+    assert cli.main(["launch", "--config", str(dppo)]) == 0

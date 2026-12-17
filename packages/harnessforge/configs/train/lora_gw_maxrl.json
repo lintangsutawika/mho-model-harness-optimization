@@ -1,0 +1,10 @@
+{
+ "_comment": "Shared LoRA gateway for the MaxRL smoke race (registers DPPO via lora_gw.json). One node: trainer on 4 GPUs, 4 TP1 engines on the other 4 (the 2-node gw-4 could not schedule on the busy reservation).",
+ "extends": "lora_gw.json",
+ "run_id": "platoon-lora-gw-5",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-maxrl/src",
+ "gateway": {
+  "trainer_gpus": 4,
+  "rollout_nodes": 0
+ }
+}
